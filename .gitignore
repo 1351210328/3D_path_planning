@@ -2,12 +2,13 @@
 # 3D 多机械臂协同路径规划项目 .gitignore（严禁上传数据集与运行缓存）
 # =========================================================
 
-# 1. 数据集与大规模实验产物（严禁上传 GitHub）
+# 1. 数据集与大规模实验/过程产物（严禁上传 GitHub）
 datasets/
 data/
 outputs/
 renders/
 artifacts/
+process_files/
 *.obj
 *.glb
 *.gltf
@@ -61,3 +62,4 @@ Thumbs.db
 *.swp
 *.swo
 *.log
+
