@@ -360,13 +360,23 @@ def sample_zone_surface_walk_at_seed(
         tang = ref - float(np.dot(ref, n_cur)) * n_cur
     tang /= max(1e-8, float(np.linalg.norm(tang)))
 
-    step_walk = 0.068
-    n_steps = max(3, min(14, int(round(target_len_m / step_walk))))
+    step_walk = 0.062
+    n_steps = max(3, min(36, int(round(target_len_m / step_walk))))
     walk_pts = [p_cur]
     walk_nrms = [n_cur]
     standoff_probe = 0.036
+    # 为非折痕面板路径引入温和曲率漂移（弧线/微弯而非笔直巧克力棒！）
+    arc_drift_rad = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.06, 0.22)) if rng.random() < 0.72 else 0.0
 
     for _ in range(n_steps):
+        if abs(arc_drift_rad) > 1e-4:
+            # 绕当前局部表面法向旋转切向形成真实贴面弧线
+            dR = Rotation.from_rotvec(n_cur * arc_drift_rad).as_matrix()
+            tang = dR @ tang
+            tang = tang - float(np.dot(tang, n_cur)) * n_cur
+            tn0 = float(np.linalg.norm(tang))
+            if tn0 > 1e-4:
+                tang /= tn0
         p_guess = p_cur + step_walk * tang
         d_s, nearest_p, nearest_n = surf_helper.nearest_surface(p_guess[None, :])
         # 若跳出空洞缺口（最近表面距离 > 5.5cm），立刻平滑收尾，绝不跨空拉线！
@@ -534,14 +544,25 @@ def resample_and_orient_seam(
 
     arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
     total_len = float(arc[-1])
-    n_samples = max(4, min(28, int(np.ceil(total_len / step_m)) + 1))
+    # v4.1: 取消 28 路点上限！短 L1 缝自动细化保证 >=4 点，超长 L4 骨干缝支持高达 92 路点精确保真！
+    eff_step = min(step_m, max(0.016, total_len / 3.0)) if total_len < 0.16 else step_m
+    n_samples = max(4, min(92, int(np.ceil(total_len / eff_step)) + 1))
     s_new = np.linspace(0.0, total_len, n_samples)
 
     p_new = np.column_stack([np.interp(s_new, arc, pts[:, d]) for d in range(3)])
     z_new = np.column_stack([np.interp(s_new, arc, tz[:, d]) for d in range(3)])
     if len(p_new) >= 5:
+        # 仅在平缓过渡点做轻度光滑，保留 L/U/Z/多折弯处的真实尖锐拐角！
         p_sm = p_new.copy()
-        p_sm[1:-1] = 0.20 * p_new[:-2] + 0.60 * p_new[1:-1] + 0.20 * p_new[2:]
+        for k_s in range(1, len(p_new) - 1):
+            v1 = p_new[k_s] - p_new[k_s - 1]
+            v2 = p_new[k_s + 1] - p_new[k_s]
+            n1 = float(np.linalg.norm(v1))
+            n2 = float(np.linalg.norm(v2))
+            if n1 > 1e-5 and n2 > 1e-5:
+                cos_k = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
+                if cos_k > 0.88:
+                    p_sm[k_s] = 0.16 * p_new[k_s - 1] + 0.68 * p_new[k_s] + 0.16 * p_new[k_s + 1]
         p_new = p_sm
 
     z_new /= np.maximum(np.linalg.norm(z_new, axis=1, keepdims=True), 1e-8)

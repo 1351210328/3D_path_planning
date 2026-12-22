@@ -253,18 +253,24 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     min_gap_cm = float(meta.get("min_portal_wall_gap_m", 0.0)) * 100.0
     int_pct = 100.0 * meta.get("num_interior_paths", 0) / max(1, meta.get("num_paths", 1))
 
+    tot_len = float(meta.get("total_path_length_m", 0.0))
+    n_l4 = int(meta.get("num_long_backbone_paths", 0))
+    l4_pct = float(meta.get("long_backbone_length_ratio", 0.0)) * 100.0
+    ns_pct = float(meta.get("non_straight_length_ratio", 0.0)) * 100.0
+    cr_pct = float(meta.get("crease_seam_ratio", 0.0)) * 100.0
+    n_ho = int(meta.get("num_handoff_paths", 0))
+
     line1 = (
-        f"MP3D-Synth v4 | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
+        f"MP3D-Synth v4.1 | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
         f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | "
-        f"Robots: {meta['num_robots']} (RealCAD:{n_real}, {meta['layout_type']}) | "
-        f"Portals: {meta.get('num_portals', 0)} (MinGap:{min_gap_cm:.0f}cm)"
+        f"Robots: {meta['num_robots']} (RealCAD:{n_real}) | "
+        f"TotalLen: {tot_len:.1f}m | L4(>=1m): {n_l4} ({l4_pct:.0f}%)"
     )
     line2 = (
-        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% | "
+        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% Crease:{cr_pct:.0f}% NonStr:{ns_pct:.0f}% Handoff:{n_ho} | "
         f"Ceil:{zc.get('interior_ceiling',0)} Side:{zc.get('interior_side_wall',0)} FR:{zc.get('interior_front_rear',0)} "
         f"Flr:{zc.get('interior_floor_corner',0)} ExtC:{zc.get('exterior_ceiling_crease',0)} Smp:{zc.get('simple_accessible_seam',0)}) | "
-        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d Conf:{conflicts}f | "
-        f"Mag=IntCeil Cyn=IntSide Org=IntFR Gld=IntFlr Lim=ExtC Blu=Smp"
+        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d | Bold=L4(>=1m)"
     )
     draw.text((16, 15), line1, fill=(22, 28, 38), font=f_title)
     draw.text((16, 52), line2, fill=(52, 62, 78), font=f_sub)

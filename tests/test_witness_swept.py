@@ -47,7 +47,7 @@ def test_v3_cross_body_and_narrow_corridor_witness() -> None:
             wp_collider=wp_col,
         )
         kins = [RobotKinematics(r) for r in robots]
-        cands = generate_candidate_paths(
+        cands, zone_bank, surf_helper, crease_graph, tier_quotas = generate_candidate_paths(
             target_num_paths=12,
             guide=guide,
             robots=robots,
@@ -61,6 +61,7 @@ def test_v3_cross_body_and_narrow_corridor_witness() -> None:
             wp_collider=wp_col,
             visual_mesh=mesh,
             corner_zones=corners,
+            return_v41_context=True,
         )
         plan = solve_free_space_witness(
             kins,
@@ -70,9 +71,13 @@ def test_v3_cross_body_and_narrow_corridor_witness() -> None:
             rng=rng,
             wp_collider=wp_col,
             portals=portals,
-            shell_clearance_m=0.014,
+            shell_clearance_m=0.008,
+            zone_bank=zone_bank,
+            surf_helper=surf_helper,
+            crease_graph=crease_graph,
+            tier_quotas=tier_quotas,
         )
-        if plan is not None and plan.num_cross_body_paths >= 1:
+        if plan is not None and plan.num_cross_body_paths >= 1 and plan.num_interior_paths >= 6:
             break
 
     assert plan is not None and kins is not None

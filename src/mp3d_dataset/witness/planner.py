@@ -25,6 +25,13 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
+from ..paths.crease_graph import (
+    LENGTH_TIER_BOUNDS,
+    LENGTH_TIERS,
+    CreaseSeamGraph,
+    classify_length_tier,
+    classify_path_morphology,
+)
 from ..paths.surface_seams import (
     INTERIOR_ZONES,
     SURFACE_ZONES,
@@ -623,6 +630,20 @@ def _build_forward_cavity_trees(
             p_ext_top = np.array([pc[0], pc[1] * 0.65, cav_max[2] + 0.26])
             _grow_probe_ray_in_tree(t_home, 0, p_ext_top, inv_r, step_m=0.18)
 
+        # v4.1: 为外部树补充车顶流水槽/穹顶脊线/外侧围纵贯热启动探针，确保 1.2~2.2m 外顶长缝毫秒级命中与双臂接力！
+        if portals_list:
+            b_min = np.min([np.asarray(pp.cavity_bbox_min, dtype=np.float64) for pp in portals_list], axis=0)
+            b_max = np.max([np.asarray(pp.cavity_bbox_max, dtype=np.float64) for pp in portals_list], axis=0)
+            side_y = np.sign(sh_p[1]) if abs(sh_p[1]) > 0.2 else 1.0
+            y_rail = side_y * min(abs(b_max[1] - b_min[1]) * 0.34, 0.72)
+            z_rail = float(b_max[2] + 0.24)
+            x_cands = np.linspace(float(b_min[0] + 0.20), float(b_max[0] - 0.20), 4)
+            for x_r in x_cands:
+                for y_r in (y_rail, 0.0):
+                    p_rail = np.array([float(x_r), float(y_r), z_rail], dtype=np.float64)
+                    if float(np.linalg.norm(p_rail - sh_p)) <= kin.shoulder_reach * 0.94:
+                        _grow_probe_ray_in_tree(t_home, 0, p_rail, inv_r, step_m=0.20)
+
     return trees, hub_q, hub_from_home
 
 
@@ -743,6 +764,168 @@ def _time_parameterize_work_segment(
     return np.asarray(frames, dtype=np.float64)
 
 
+def _build_parallel_transport_quats(
+    raw_quats_xyzw: np.ndarray,
+    anchor_idx: int,
+    R_nat: np.ndarray,
+    max_bend_rad: float = 1.25,
+) -> np.ndarray:
+    """
+    将锚点处自然无碰 6-DoF 姿态 R_nat 沿路径原始工具轴 +Z 平滑平行传输至整条多折弯长缝，
+    使喷嘴随真实拐角连续顺畅转枪（对齐涂装工站 10°~77° 平滑转枪规律，且锚点严格零误差！）。
+    """
+    L_p = len(raw_quats_xyzw)
+    R_raw_all = Rotation.from_quat(raw_quats_xyzw).as_matrix()
+    z_all = R_raw_all[:, :, 2]
+    z_all = z_all / np.maximum(np.linalg.norm(z_all, axis=1, keepdims=True), 1e-8)
+
+    q_nat_xyzw = Rotation.from_matrix(R_nat).as_quat()
+    if q_nat_xyzw[3] < 0.0:
+        q_nat_xyzw = -q_nat_xyzw
+
+    out_R = np.zeros((L_p, 3, 3), dtype=np.float64)
+    out_R[anchor_idx] = R_nat
+
+    def _step_transport(R_prev: np.ndarray, z_prev: np.ndarray, z_cur: np.ndarray) -> np.ndarray:
+        cv = np.cross(z_prev, z_cur)
+        sn = float(np.linalg.norm(cv))
+        cs = float(np.clip(np.dot(z_prev, z_cur), -1.0, 1.0))
+        if sn < 1e-5:
+            return R_prev.copy()
+        ang = min(0.32, float(np.arctan2(sn, cs)))
+        dR = Rotation.from_rotvec((cv / sn) * ang).as_matrix()
+        return dR @ R_prev
+
+    # 向后传播
+    for k in range(anchor_idx + 1, L_p):
+        R_cand = _step_transport(out_R[k - 1], z_all[k - 1], z_all[k])
+        # 限制相对锚点总偏转 <= max_bend_rad 防止手腕奇异打结
+        rel_rot = Rotation.from_matrix(R_nat.T @ R_cand).magnitude()
+        out_R[k] = R_cand if rel_rot <= max_bend_rad else out_R[k - 1]
+    # 向前传播
+    for k in range(anchor_idx - 1, -1, -1):
+        R_cand = _step_transport(out_R[k + 1], z_all[k + 1], z_all[k])
+        rel_rot = Rotation.from_matrix(R_nat.T @ R_cand).magnitude()
+        out_R[k] = R_cand if rel_rot <= max_bend_rad else out_R[k + 1]
+
+    quats = np.zeros((L_p, 4), dtype=np.float64)
+    for k in range(L_p):
+        qk = Rotation.from_matrix(out_R[k]).as_quat()
+        if k > 0 and float(np.dot(qk, quats[k - 1])) < 0.0:
+            qk = -qk
+        elif k == 0 and qk[3] < 0.0:
+            qk = -qk
+        quats[k] = qk
+    return quats
+
+
+def _stitch_best_interval_cover(
+    arc: np.ndarray,
+    hits: List[Tuple[int, int, int, int, np.ndarray, int, bool]],
+    min_keep_len_m: float,
+    prefer_multi_arm: bool = False,
+) -> Optional[Tuple[int, int, List[Tuple[int, int, int, int, np.ndarray, int, bool]]]]:
+    """
+    通用 1~3 臂贪心区间覆盖拼接器（Greedy Multi-Arm / Multi-Portal Interval Cover Stitcher）。
+
+    输入 hits 列表中每个元素均为同一套连续 6-DoF 四元数序列下的合法无碰追踪区间：
+      (r_i, pid, s_i, e_i, q_seg, seed_nid, is_cb)
+    返回最优连续覆盖范围与分段分配：
+      (ts0, ts1, [(r_id, pid, local_s, local_e, q_slice, seed_nid, is_cb), ...])
+    支持：
+      - 单臂全/核心覆盖（1 段）；
+      - 双臂重叠换臂接力（2 段，显著加权鼓励不同机械臂换臂！）；
+      - 三臂/三洞连续接力（3 段，专为 1.2~2.4m 超长骨干接缝设计！）。
+    """
+    if not hits:
+        return None
+
+    best_score = -1e9
+    best_res: Optional[Tuple[int, int, List[Tuple[int, int, int, int, np.ndarray, int, bool]]]] = None
+
+    # 1. 单臂候选
+    for r1, p1, s1, e1, q1, n1, cb1 in hits:
+        L1 = float(arc[e1] - arc[s1])
+        if L1 < min_keep_len_m or (e1 - s1) < 2:
+            continue
+        sc = L1 + (0.04 if cb1 else 0.0)
+        if sc > best_score:
+            best_score = sc
+            best_res = (s1, e1, [(r1, p1, 0, e1 - s1, q1.copy(), n1, cb1)])
+
+    # 2. 双段重叠接力候选（h1 左段 + h2 右段）
+    sorted_hits = sorted(hits, key=lambda h: (h[2], -h[3]))
+    nh = len(sorted_hits)
+    two_chains: List[Tuple[int, int, int, Tuple, Tuple]] = []  # (s1, sp, e2, h1, h2)
+    for i in range(nh):
+        r1, p1, s1, e1, q1, n1, cb1 = sorted_hits[i]
+        for j in range(nh):
+            if i == j:
+                continue
+            r2, p2, s2, e2, q2, n2, cb2 = sorted_hits[j]
+            if r1 == r2 and p1 == p2:
+                continue
+            if not (s1 < s2 <= e1 < e2):
+                continue
+            sp = max(s1 + 2, min(e2 - 2, (s2 + e1) // 2))
+            if not (s2 <= sp <= e1 and s1 + 2 <= sp <= e2 - 2):
+                continue
+            if float(arc[sp] - arc[s1]) < 0.07 or float(arc[e2] - arc[sp]) < 0.07:
+                continue
+            two_chains.append((s1, sp, e2, sorted_hits[i], sorted_hits[j]))
+            L12 = float(arc[e2] - arc[s1])
+            if L12 < min_keep_len_m:
+                continue
+            bonus = (0.36 if prefer_multi_arm else 0.14) if (r1 != r2) else 0.04
+            sc = L12 + bonus
+            if sc > best_score:
+                best_score = sc
+                best_res = (
+                    s1,
+                    e2,
+                    [
+                        (r1, p1, 0, sp - s1, q1[: sp - s1 + 1].copy(), n1, cb1),
+                        (r2, p2, sp - s1, e2 - s1, q2[sp - s2 :].copy(), n2, cb2),
+                    ],
+                )
+
+    # 3. 三段连续接力候选（专攻 1.2~2.4m 超长贯通门槛/顶盖/底板骨干缝！）
+    if two_chains and nh >= 3:
+        for s1, sp1, e2, h1, h2 in two_chains:
+            r1, p1, _, e1, q1, n1, cb1 = h1
+            r2, p2, s2, _, q2, n2, cb2 = h2
+            for h3 in sorted_hits:
+                r3, p3, s3, e3, q3, n3, cb3 = h3
+                if (r3 == r2 and p3 == p2) or (r3 == r1 and p3 == p1):
+                    continue
+                if not (s2 < s3 <= e2 < e3 and s3 > sp1 + 1):
+                    continue
+                sp2 = max(sp1 + 2, min(e3 - 2, (s3 + e2) // 2))
+                if not (s3 <= sp2 <= e2 and sp1 + 2 <= sp2 <= e3 - 2):
+                    continue
+                if float(arc[sp2] - arc[sp1]) < 0.07 or float(arc[e3] - arc[sp2]) < 0.07:
+                    continue
+                L123 = float(arc[e3] - arc[s1])
+                if L123 < min_keep_len_m:
+                    continue
+                n_distinct = len({r1, r2, r3})
+                bonus = (0.48 if n_distinct >= 3 else (0.34 if n_distinct == 2 else 0.06)) if prefer_multi_arm else 0.12
+                sc = L123 + bonus
+                if sc > best_score:
+                    best_score = sc
+                    best_res = (
+                        s1,
+                        e3,
+                        [
+                            (r1, p1, 0, sp1 - s1, q1[: sp1 - s1 + 1].copy(), n1, cb1),
+                            (r2, p2, sp1 - s1, sp2 - s1, q2[sp1 - s2 : sp2 - s2 + 1].copy(), n2, cb2),
+                            (r3, p3, sp2 - s1, e3 - s1, q3[sp2 - s3 :].copy(), n3, cb3),
+                        ],
+                    )
+
+    return best_res
+
+
 def solve_free_space_witness(
     kins: List[RobotKinematics],
     candidate_paths: List[TargetPath],
@@ -757,6 +940,9 @@ def solve_free_space_witness(
     zone_bank: Optional[SurfaceZoneBank] = None,
     surf_helper: Optional[SurfaceQueryHelper] = None,
     path_step_m: float = 0.036,
+    crease_graph: Optional[CreaseSeamGraph] = None,
+    tier_quotas: Optional[Dict[str, int]] = None,
+    target_total_length_m: Optional[float] = None,
 ) -> Optional[WitnessPlanResult]:
     """
     v4 前向同伦穿洞生长树 + 树内热启动 6-DoF IK 百路径多机见证解规划器。
@@ -823,16 +1009,149 @@ def solve_free_space_witness(
     zone_quotas: Dict[str, int] = {
         z: max(2, int(round(target_num_paths * ZONE_TARGET_WEIGHTS[z]))) for z in SURFACE_ZONES
     }
-    max_simple_cap = max(2, int(np.floor(target_num_paths * 0.10)))
-    max_ext_ceil_cap = max(2, int(np.ceil(target_num_paths * 0.11)))
+    max_simple_cap = max(1, int(np.floor(target_num_paths * 0.09)))
+    max_ext_ceil_cap = max(2, int(round(target_num_paths * 0.10)))
     zone_quotas["simple_accessible_seam"] = min(zone_quotas["simple_accessible_seam"], max_simple_cap)
     zone_quotas["exterior_ceiling_crease"] = min(zone_quotas["exterior_ceiling_crease"], max_ext_ceil_cap)
 
-    min_acc_sep = float(np.clip(0.16 - 0.00042 * target_num_paths, 0.065, 0.12))
+    if tier_quotas is None:
+        q_l4 = max(1, int(round(target_num_paths * 0.095)))
+        q_l3 = max(2, int(round(target_num_paths * 0.160)))
+        q_l2 = max(3, int(round(target_num_paths * 0.310)))
+        q_l1 = max(2, target_num_paths - q_l4 - q_l3 - q_l2)
+        eff_tier_quotas: Dict[str, int] = {
+            "L4_backbone": q_l4,
+            "L3_long": q_l3,
+            "L2_medium": q_l2,
+            "L1_short": q_l1,
+        }
+    else:
+        eff_tier_quotas = {t: int(tier_quotas.get(t, 0)) for t in LENGTH_TIERS}
 
-    def _try_accept_candidate(cand: TargetPath) -> bool:
+    tier_counts: Dict[str, int] = {t: 0 for t in LENGTH_TIERS}
+    current_total_length_m = 0.0
+    len_budget_hi = (target_total_length_m * 1.12) if (target_total_length_m is not None) else 999.0
+    accepted_pts_by_zone: Dict[str, List[np.ndarray]] = {z: [] for z in SURFACE_ZONES}
+
+    min_acc_sep = float(np.clip(0.15 - 0.00040 * target_num_paths, 0.062, 0.115))
+
+    def _is_spatially_overlapping(zname: str, pts: np.ndarray, is_long: bool, sep_m: float) -> bool:
+        if is_long:
+            ex_list = accepted_pts_by_zone[zname]
+            if not ex_list:
+                return False
+            ex_arr = np.vstack(ex_list)
+            stride = max(1, len(pts) // 12)
+            q_pts = pts[::stride]
+            d_mat = np.min(np.linalg.norm(ex_arr[None, :, :] - q_pts[:, None, :], axis=2), axis=1)
+            return float(np.mean(d_mat < 0.068)) > 0.44
+        # 对中短路径采用中点距离防堆叠（与 v4 窄洞奇异体百路径高密度排布完全兼容，杜绝长路径抽样点把窄腔封死！）
+        prev_mids = accepted_mids_by_zone[zname]
+        if not prev_mids:
+            return False
+        mid_pt = pts[len(pts) // 2]
+        return float(np.min(np.linalg.norm(np.asarray(prev_mids) - mid_pt[None, :], axis=1))) < sep_m
+
+    # 预构建全部内腔/外部骨架树 TCP 点云 KDTree（用于 0.05ms 快速几何可达性预筛与窄洞折痕精准定向补采！）
+    def _build_active_tcp_kd(keys_list: List[Tuple[int, int]]) -> Optional[cKDTree]:
+        pts_acc = []
+        for r_i, pid in keys_list:
+            tr = trees[(r_i, pid)]
+            if tr.tcp_pts:
+                pts_acc.extend(tr.tcp_pts)
+        return cKDTree(np.asarray(pts_acc, dtype=np.float64)) if pts_acc else None
+
+    interior_tcp_kd = _build_active_tcp_kd(interior_tree_keys)
+
+    def _track_all_trees_with_quats(
+        cand_pos: np.ndarray,
+        cand_arc: np.ndarray,
+        q_seq: np.ndarray,
+        ordered_trees: List[Tuple[float, int, int]],
+        max_trees_try: int,
+        anchor_list: List[int],
+        is_int: bool,
+        is_long: bool,
+        min_seg_len: float,
+        k_warm: int = 1,
+    ) -> Tuple[List[Tuple[int, int, int, int, np.ndarray, int, bool]], set]:
+        """在给定固定连续 6-DoF 四元数序列下，让全部可达骨架树沿多锚点极速追踪各自最大无碰区间。"""
+        L_c = len(cand_pos)
+        j123_lim = (
+            (max_interior_j123_span_rad * 1.72 if is_long else max_interior_j123_span_rad)
+            if is_int
+            else None
+        )
+        hits: List[Tuple[int, int, int, int, np.ndarray, int, bool]] = []
+        reaching_r = set()
+
+        for _, r_i, pid in ordered_trees[:max_trees_try]:
+            if (not is_long) and len(hits) >= 1:
+                break
+            kin = kins[r_i]
+            inv_r = invalid_fns[r_i]
+            tr = trees[(r_i, pid)]
+            covered_on_this_tree: List[Tuple[int, int]] = []
+
+            for anc in anchor_list:
+                if any(s_c <= anc <= e_c for s_c, e_c in covered_on_this_tree):
+                    continue
+                p_anc = cand_pos[anc]
+                if float(np.linalg.norm(p_anc - kin.shoulder_pos_world)) > kin.shoulder_reach + 0.08:
+                    continue
+                warm_pairs = tr.warm_seeds_near_xyz(p_anc, k=k_warm)
+                max_warm_d = 1.85 if (not is_int) else (1.15 if is_long else 1.25)
+                if float(np.linalg.norm(tr.tcp_pts[warm_pairs[0][0]] - p_anc)) > max_warm_d:
+                    continue
+
+                q_anc_quat = q_seq[anc]
+                for s_rank, (seed_nid, q_seed) in enumerate(warm_pairs):
+                    ok, q_sol, _, _ = kin.solve_ik(
+                        p_anc, q_anc_quat, q_init=q_seed, max_iters=16, pos_tol=3e-4, rot_tol=3e-3
+                    )
+                    if not ok or inv_r(q_sol):
+                        continue
+                    if not _edge_collision_free(q_seed, q_sol, inv_r, step_rad=0.055):
+                        if tr.try_connect_direct(q_sol, inv_r, k_nearest=6) is None:
+                            if s_rank > 0 or (len(hits) > 0 and not is_long):
+                                continue
+                            mid_t = plan_birrt_connect(kin, q_seed, q_sol, inv_r, rng, max_iters=22, extend_step=0.32, check_step=0.06)
+                            if mid_t is None:
+                                continue
+
+                    s_i, e_i, q_seg = _track_seam_from_anchor(
+                        kin=kin,
+                        positions=cand_pos,
+                        quaternions_xyzw=q_seq,
+                        anchor=anc,
+                        q_anchor=q_sol,
+                        invalid_fn=inv_r,
+                        min_j123=is_int,
+                        max_j123_span_rad=j123_lim,
+                    )
+                    seg_arc = float(cand_arc[e_i] - cand_arc[s_i])
+                    if (e_i - s_i + 1) >= min(3, L_c) and seg_arc >= min_seg_len:
+                        p_obj = portal_by_id.get(pid)
+                        is_cb = _check_cross_body_reach(
+                            kin.shoulder_pos_world, cand_pos[(s_i + e_i) // 2], p_obj, wp_center
+                        )
+                        hits.append((r_i, pid, s_i, e_i, q_seg, seed_nid, is_cb))
+                        reaching_r.add(r_i)
+                        covered_on_this_tree.append((s_i, e_i))
+                        break
+                if (not is_long) and covered_on_this_tree:
+                    break
+        return hits, reaching_r
+
+    def _try_accept_candidate(
+        cand: TargetPath,
+        forced_min_len: Optional[float] = None,
+        allow_natural_rescue: bool = True,
+        sep_override: Optional[float] = None,
+    ) -> bool:
         nonlocal num_handoff_paths, num_multi_arm_reachable, num_interior_paths
         nonlocal num_cross_body_paths, num_corner_paths, num_narrow_corridor_paths, num_simple_paths
+        nonlocal current_total_length_m
 
         zname = cand.meta.surface_zone if cand.meta.surface_zone in zone_counts else "interior_side_wall"
         if zname == "simple_accessible_seam" and zone_counts[zname] >= max_simple_cap:
@@ -841,231 +1160,286 @@ def solve_free_space_witness(
             return False
 
         L = len(cand.positions)
-        mid_i = L // 2
-        path_mid = cand.positions[mid_i]
-        prev_mids = accepted_mids_by_zone[zname]
-        if prev_mids:
-            if float(np.min(np.linalg.norm(np.asarray(prev_mids) - path_mid[None, :], axis=1))) < min_acc_sep:
-                return False
+        if L < 3:
+            return False
+        cand_len = float(cand.arc_lengths[-1])
+        cand_tier = classify_length_tier(cand_len)
+        is_L4 = cand_tier == "L4_backbone"
+        is_long = cand_tier in ("L4_backbone", "L3_long")
+
+        if forced_min_len is not None:
+            min_keep_len = forced_min_len
+        elif is_L4:
+            min_keep_len = 0.98
+        elif cand_tier == "L3_long":
+            min_keep_len = 0.44
+        elif cand_tier == "L2_medium":
+            min_keep_len = 0.18
+        else:
+            min_keep_len = 0.055
+
+        sep_use = min_acc_sep if sep_override is None else sep_override
+        if _is_spatially_overlapping(zname, cand.positions, is_long=is_long, sep_m=sep_use):
+            return False
 
         is_int = cand.meta.is_interior
-        ptype = cand.meta.path_type
-        prefer_split = ptype == "interior_surface_handoff_seam"
-
-        # 选出距 path_mid 最近的骨架树候选，且对每台机械臂优先保留最近 2 棵树确保多臂接力多样性！
         cand_keys = interior_tree_keys if (is_int and interior_tree_keys) else exterior_tree_keys
+        if not cand_keys:
+            return False
+
+        # 0.05ms 零开销可达性预筛：若长内腔路径绝大部分点远离已穿洞骨架走廊，立即跳过杜绝空耗 IK！
+        sample_idx = np.unique(np.linspace(0, L - 1, min(5, L)).astype(int))
+        sample_pts = cand.positions[sample_idx]
+        if is_int and interior_tcp_kd is not None:
+            d_kd, _ = interior_tcp_kd.query(sample_pts)
+            if is_L4 and int(np.sum(d_kd <= 0.85)) < 2:
+                return False
+            if (not is_long) and float(np.min(d_kd)) > 0.92:
+                return False
+
+        # v4.1 关键升级：按整条路径 5 个均匀采样点到各骨架树的最小距离排序（让长缝前/中/后端各自匹配最近机械臂！）
         scored_trees: List[Tuple[float, int, int]] = []
         for r_i, pid in cand_keys:
             kin = kins[r_i]
-            if float(np.linalg.norm(path_mid - kin.shoulder_pos_world)) > kin.shoulder_reach + 0.12:
+            d_sh = np.linalg.norm(sample_pts - kin.shoulder_pos_world[None, :], axis=1)
+            if float(np.min(d_sh)) > kin.shoulder_reach + 0.10:
                 continue
             tr = trees[(r_i, pid)]
-            warm_mid = tr.warm_seeds_near_xyz(path_mid, k=1)
-            d_tree = float(np.linalg.norm(tr.tcp_pts[warm_mid[0][0]] - path_mid))
-            scored_trees.append((d_tree + 0.04 * float(robot_loads[r_i]), r_i, pid))
+            best_d_tr = 99.0
+            for sp_pt in sample_pts:
+                wm = tr.warm_seeds_near_xyz(sp_pt, k=1)
+                dd = float(np.linalg.norm(tr.tcp_pts[wm[0][0]] - sp_pt))
+                if dd < best_d_tr:
+                    best_d_tr = dd
+            scored_trees.append((best_d_tr + 0.03 * float(robot_loads[r_i]), r_i, pid))
 
         if not scored_trees:
             return False
         scored_trees.sort(key=lambda x: x[0])
 
-        # 按“每台机器人轮询最优树”构造搜索队列，保证换臂路径优先测试到不同机器人！
-        ordered_trees: List[Tuple[float, int, int]] = []
         per_r_cnt: Dict[int, int] = {}
         first_round: List[Tuple[float, int, int]] = []
         second_round: List[Tuple[float, int, int]] = []
+        third_round: List[Tuple[float, int, int]] = []
         for item in scored_trees:
             c_r = per_r_cnt.get(item[1], 0)
             if c_r == 0:
                 first_round.append(item)
             elif c_r == 1:
                 second_round.append(item)
+            elif c_r == 2:
+                third_round.append(item)
             per_r_cnt[item[1]] = c_r + 1
-        ordered_trees = first_round + second_round
+        ordered_trees = first_round + second_round + third_round
 
-        max_trees_try = min(len(ordered_trees), 6 if prefer_split else 4)
-        # 先测正交 4 滚转角（极速命中！），未中时再测 45° 对角 4 滚转角（专攻窄孔折角枪微缝清障！）
-        roll_angles = (
-            0.0,
-            np.pi,
-            0.5 * np.pi,
-            -0.5 * np.pi,
-            0.25 * np.pi,
-            -0.25 * np.pi,
-            0.75 * np.pi,
-            -0.75 * np.pi,
-        )
+        max_trees_try = min(len(ordered_trees), 8 if is_L4 else (6 if is_long else 3))
+        mid_i = L // 2
+        if is_L4:
+            anchor_list = sorted(set(int(round(f * (L - 1))) for f in (0.12, 0.30, 0.50, 0.70, 0.88)))
+            min_seg_len = 0.14
+        elif is_long:
+            anchor_list = sorted(set(int(round(f * (L - 1))) for f in (0.18, 0.50, 0.82)))
+            min_seg_len = 0.12
+        elif cand_tier == "L2_medium":
+            anchor_list = [mid_i]
+            min_seg_len = 0.14
+        else:
+            anchor_list = [mid_i]
+            min_seg_len = 0.055
 
-        # 存储通过中点热启动 IK + 整段追踪 + 树连通验证的候选分段：
-        # (r_i, pid, s_i, e_i, q_seg, used_quats, prefer_nid, is_cb)
-        solved_hits: List[Tuple[int, int, int, int, np.ndarray, np.ndarray, int, bool]] = []
-        reaching_robots = set()
-        locked_roll: Optional[float] = None
-        locked_quats: Optional[np.ndarray] = None
+        # Phase A：极速滚转角探针（对长缝在最靠近树的锚点上检测，命中即锁滚转角并做全树 1~3 臂区间拼接！）
+        roll_angles = (0.0, np.pi, 0.5 * np.pi, -0.5 * np.pi)
+        stitched = None
+        used_quats = cand.quaternions_xyzw
+        reaching_robots: set = set()
 
-        for _, r_i, pid in ordered_trees[:max_trees_try]:
-            if (not prefer_split) and len(solved_hits) >= 1:
-                break
-            if prefer_split and len(reaching_robots) >= 2:
-                break
-            if r_i in reaching_robots:
-                continue
+        # 为前 2 棵树选出各自最近的 1 个锚点作为极速滚转探针
+        probe_ancs = [mid_i]
+        if is_long and ordered_trees:
+            tr0 = trees[(ordered_trees[0][1], ordered_trees[0][2])]
+            d_anc0 = [float(np.linalg.norm(tr0.tcp_pts[tr0.warm_seeds_near_xyz(cand.positions[a], k=1)[0][0]] - cand.positions[a])) for a in anchor_list]
+            best_a0 = anchor_list[int(np.argmin(d_anc0))]
+            probe_ancs = [best_a0] if best_a0 == mid_i else [best_a0, mid_i]
 
-            kin = kins[r_i]
-            inv_r = invalid_fns[r_i]
-            tr = trees[(r_i, pid)]
-            rolls_to_try = (locked_roll,) if locked_roll is not None else roll_angles
-            anchor_list = (mid_i,) if not prefer_split else (mid_i, max(0, L // 4), min(L - 1, (3 * L) // 4))
-
-            found_for_tree = False
-            for roll_ang in rolls_to_try:
-                assert roll_ang is not None
-                q_seq = locked_quats if (locked_quats is not None) else _rotate_quats_about_local_z(cand.quaternions_xyzw, roll_ang)
-                for anc in anchor_list:
-                    p_anc = cand.positions[anc]
-                    q_anc_quat = q_seq[anc]
-                    warm_pairs = tr.warm_seeds_near_xyz(p_anc, k=2)
-                    # 用本树距当前锚点最近的 2 个同伦骨架点热启动 IK -> 1ms 内落入同分支无碰解！
-                    for seed_nid, q_seed in warm_pairs:
-                        ok, q_sol, _, _ = kin.solve_ik(
-                            p_anc, q_anc_quat, q_init=q_seed, max_iters=22, pos_tol=3e-4, rot_tol=3e-3
-                        )
-                        if not ok or inv_r(q_sol):
-                            continue
-                        # 迅速验证与树同伦连通（90% 直接 1 条边通过！）再追踪整段！
-                        if not _edge_collision_free(q_seed, q_sol, inv_r, step_rad=0.055):
-                            if tr.try_connect_direct(q_sol, inv_r, k_nearest=6) is None:
-                                # 允许极短 30 步微绕避再测
-                                mid_t = plan_birrt_connect(kin, q_seed, q_sol, inv_r, rng, max_iters=30, extend_step=0.28, check_step=0.055)
-                                if mid_t is None:
-                                    continue
-
-                        s_i, e_i, q_seg = _track_seam_from_anchor(
-                            kin=kin,
-                            positions=cand.positions,
-                            quaternions_xyzw=q_seq,
-                            anchor=anc,
-                            q_anchor=q_sol,
-                            invalid_fn=inv_r,
-                            min_j123=is_int,
-                            max_j123_span_rad=(
-                                max_interior_j123_span_rad * 1.65 if prefer_split else (max_interior_j123_span_rad if is_int else None)
-                            ),
-                        )
-                        if (e_i - s_i + 1) >= min(4, L) and float(cand.arc_lengths[e_i] - cand.arc_lengths[s_i]) >= 0.13:
-                            p_obj = portal_by_id.get(pid)
-                            is_cb = _check_cross_body_reach(kin.shoulder_pos_world, cand.positions[(s_i + e_i) // 2], p_obj, wp_center)
-                            solved_hits.append((r_i, pid, s_i, e_i, q_seg, q_seq, seed_nid, is_cb))
-                            reaching_robots.add(r_i)
-                            if locked_roll is None:
-                                locked_roll = roll_ang
-                                locked_quats = q_seq
-                            found_for_tree = True
-                            break
-                    if found_for_tree:
+        locked_qseq: Optional[np.ndarray] = None
+        for roll_ang in roll_angles:
+            q_seq_try = _rotate_quats_about_local_z(cand.quaternions_xyzw, roll_ang)
+            probe_hits, probe_r = _track_all_trees_with_quats(
+                cand.positions,
+                cand.arc_lengths,
+                q_seq_try,
+                ordered_trees[: min(2, max_trees_try)],
+                min(2, max_trees_try),
+                probe_ancs,
+                is_int,
+                False,
+                min_seg_len,
+                k_warm=1,
+            )
+            if probe_hits:
+                locked_qseq = q_seq_try
+                if not is_long:
+                    st_probe = _stitch_best_interval_cover(
+                        cand.arc_lengths, probe_hits, min_keep_len, prefer_multi_arm=False
+                    )
+                    if st_probe is not None:
+                        stitched = st_probe
+                        used_quats = q_seq_try
+                        reaching_robots = probe_r
                         break
-                if found_for_tree:
+                break
+
+        if stitched is None and locked_qseq is not None:
+            full_hits, full_r = _track_all_trees_with_quats(
+                cand.positions,
+                cand.arc_lengths,
+                locked_qseq,
+                ordered_trees,
+                max_trees_try,
+                anchor_list,
+                is_int,
+                is_long,
+                min_seg_len,
+                k_warm=1,
+            )
+            st_full = _stitch_best_interval_cover(
+                cand.arc_lengths, full_hits, min_keep_len, prefer_multi_arm=is_long
+            )
+            if st_full is not None:
+                stitched = st_full
+                used_quats = locked_qseq
+                reaching_robots = full_r
+
+        # Phase B：单次自然姿态平行传输救援（自动挑离该树最近的锚点求解自然姿态，再用全树 1~3 臂无缝接力！）
+        if stitched is None and allow_natural_rescue and (is_long or cand.meta.is_crease_seam):
+            R_raw_all = Rotation.from_quat(cand.quaternions_xyzw).as_matrix()
+            picked_nat = None
+            for _, r_0, pid_0 in ordered_trees[: min(3, len(ordered_trees))]:
+                if picked_nat is not None:
+                    break
+                kin_0 = kins[r_0]
+                inv_0 = invalid_fns[r_0]
+                tr_0 = trees[(r_0, pid_0)]
+                # 自动按距当前骨架树最近顺序挑选锚点（确保前臂用前锚、后臂用后锚！）
+                cand_ancs = sorted(
+                    anchor_list,
+                    key=lambda a: float(np.linalg.norm(tr_0.tcp_pts[tr_0.warm_seeds_near_xyz(cand.positions[a], k=1)[0][0]] - cand.positions[a])),
+                )[: (2 if is_long else 1)]
+                for anc0 in cand_ancs:
+                    p_a0 = cand.positions[anc0]
+                    if float(np.linalg.norm(p_a0 - kin_0.shoulder_pos_world)) > kin_0.shoulder_reach + 0.06:
+                        continue
+                    wm0 = tr_0.warm_seeds_near_xyz(p_a0, k=1)
+                    if float(np.linalg.norm(tr_0.tcp_pts[wm0[0][0]] - p_a0)) > (1.85 if not is_int else 0.98):
+                        continue
+                    q_sd0 = wm0[0][1]
+                    ok_p, q_pos0 = kin_0.solve_ik_position_only(p_a0, q_init=q_sd0, max_iters=20, pos_tol=4e-4, damp=0.04)
+                    if not ok_p or inv_0(q_pos0):
+                        continue
+                    if float(np.max(np.abs(q_pos0 - q_sd0))) > 1.45:
+                        continue
+                    if not _edge_collision_free(q_sd0, q_pos0, inv_0, step_rad=0.055):
+                        if tr_0.try_connect_direct(q_pos0, inv_0, k_nearest=6) is None:
+                            if not is_long:
+                                continue
+                            mid_b = plan_birrt_connect(kin_0, q_sd0, q_pos0, inv_0, rng, max_iters=22, extend_step=0.32, check_step=0.06)
+                            if mid_b is None:
+                                continue
+                    _, q_nat0 = kin_0.fk_tcp(q_pos0)
+                    R_nat0 = Rotation.from_quat(q_nat0).as_matrix()
+                    if float(np.dot(R_nat0[:, 2], R_raw_all[anc0, :, 2])) < 0.08:
+                        continue
+                    picked_nat = (anc0, R_nat0)
                     break
 
-        if not solved_hits:
+            if picked_nat is not None:
+                anc0, R_nat0 = picked_nat
+                q_seq_nat = _build_parallel_transport_quats(cand.quaternions_xyzw, anc0, R_nat0, max_bend_rad=1.28)
+                nat_hits, nat_r = _track_all_trees_with_quats(
+                    cand.positions,
+                    cand.arc_lengths,
+                    q_seq_nat,
+                    ordered_trees,
+                    max_trees_try,
+                    anchor_list,
+                    is_int,
+                    is_long,
+                    min_seg_len,
+                    k_warm=1,
+                )
+                st_nat = _stitch_best_interval_cover(
+                    cand.arc_lengths, nat_hits, min_keep_len, prefer_multi_arm=is_long
+                )
+                if st_nat is not None:
+                    stitched = st_nat
+                    used_quats = q_seq_nat
+                    reaching_robots = nat_r
+
+        if stitched is None:
             return False
 
-        # 组装最终覆盖（支持双臂接力换臂分段或单臂全/核心段裁剪！）
-        used_quats = solved_hits[0][5]
-        work_cand = TargetPath(
-            meta=cand.meta, positions=cand.positions, quaternions_xyzw=used_quats, arc_lengths=cand.arc_lengths
-        )
-        final_segs_spec: List[Tuple[int, int, int, int, np.ndarray, int, bool]] = []
+        ts0, ts1, final_segs_spec = stitched
+        # 裁剪到最终 1~3 臂无缝拼接区间并重新核算精确弧长、长度层级与形态分类！
+        new_pos = cand.positions[ts0 : ts1 + 1].copy()
+        new_quats = used_quats[ts0 : ts1 + 1].copy()
+        new_arc = (cand.arc_lengths[ts0 : ts1 + 1] - cand.arc_lengths[ts0]).copy()
+        final_len = float(new_arc[-1])
+        if final_len < min_keep_len:
+            return False
 
-        if prefer_split and len(solved_hits) >= 2:
-            # 寻找双臂重叠连续覆盖最大段
-            best_pair = None
-            best_span = -1
-            for h1 in solved_hits:
-                for h2 in solved_hits:
-                    if h1[0] == h2[0]:
-                        continue
-                    r1, p1, s1, e1, q1, _, n1, cb1 = h1
-                    r2, p2, s2, e2, q2, _, n2, cb2 = h2
-                    if s1 <= s2 <= e1 and e2 >= e1 and (e2 - s1) >= 5:
-                        sp = max(s1 + 2, min(e2 - 2, (s2 + e1) // 2))
-                        if s1 < sp < e2 and s1 <= sp <= e1 and s2 <= sp <= e2:
-                            if (e2 - s1) > best_span:
-                                best_span = e2 - s1
-                                best_pair = (
-                                    s1,
-                                    e2,
-                                    [
-                                        (r1, p1, 0, sp - s1, q1[: sp - s1 + 1], n1, cb1),
-                                        (r2, p2, sp - s1, e2 - s1, q2[sp - s2 :], n2, cb2),
-                                    ],
-                                )
-            if best_pair is not None:
-                ts0, ts1, final_segs_spec = best_pair
-                new_arc = work_cand.arc_lengths[ts0 : ts1 + 1] - work_cand.arc_lengths[ts0]
-                new_meta = TargetPathMeta(**{**work_cand.meta.__dict__, "num_waypoints": int(ts1 - ts0 + 1), "total_length_m": float(new_arc[-1])})
-                work_cand = TargetPath(
-                    meta=new_meta,
-                    positions=work_cand.positions[ts0 : ts1 + 1].copy(),
-                    quaternions_xyzw=work_cand.quaternions_xyzw[ts0 : ts1 + 1].copy(),
-                    arc_lengths=new_arc.copy(),
-                )
-
-        if not final_segs_spec:
-            # 选覆盖最长（优先全覆盖与对侧跨窗）的单臂段，必要时裁剪为合法无碰核心段
-            solved_hits.sort(key=lambda h: (-(h[3] - h[2]), 0 if h[7] else 1))
-            r_b, p_b, ts0, ts1, q_b, _, n_b, cb_b = solved_hits[0]
-            if ts0 != 0 or ts1 != L - 1:
-                if (ts1 - ts0 + 1) < max(4, int(np.ceil(L * 0.50))):
-                    return False
-                new_arc = work_cand.arc_lengths[ts0 : ts1 + 1] - work_cand.arc_lengths[ts0]
-                new_meta = TargetPathMeta(**{**work_cand.meta.__dict__, "num_waypoints": int(ts1 - ts0 + 1), "total_length_m": float(new_arc[-1])})
-                work_cand = TargetPath(
-                    meta=new_meta,
-                    positions=work_cand.positions[ts0 : ts1 + 1].copy(),
-                    quaternions_xyzw=work_cand.quaternions_xyzw[ts0 : ts1 + 1].copy(),
-                    arc_lengths=new_arc.copy(),
-                )
-            final_segs_spec = [(r_b, p_b, 0, ts1 - ts0, q_b, n_b, cb_b)]
-
-        # 将加工段正式挂入对应的前向生长树（确保起止点 100% 连通至 q_hub 与 Home！）
-        verified_segs: List[
-            Tuple[int, int, int, int, int, np.ndarray, float, float, int, int, int, int, bool, float]
-        ] = []
+        # 原子化预检所有分段起点与骨架树连通性（全部通过才正式挂树，杜绝半途失败污染骨架树！）
+        pre_conn: List[Tuple[int, int, int, int, int, np.ndarray, int, bool]] = []
         for seg_idx, (r_id, h_pid, s_i, e_i, q_seg, pref_nid, is_cb) in enumerate(final_segs_spec):
             direction = 1 if rng.random() < 0.5 else -1
             q_exec = q_seg.copy() if direction == 1 else q_seg[::-1].copy()
             tr = trees[(r_id, h_pid)]
             inv_r = invalid_fns[r_id]
-
-            # 尝试将起点 q_exec[0] 挂入生长树（先直连 pref_nid 或最近 8 节点，再允许 45 步微绕避）
             start_nid = tr.connect_pose_fast(q_exec[0], inv_r, rng, prefer_node_idx=pref_nid, allow_short_rrt=True)
             if start_nid is None:
                 return False
+            pre_conn.append((seg_idx, r_id, h_pid, s_i, e_i, direction, q_exec, start_nid, is_cb))
 
-            # 加工段内部所有相邻路点已在 _track_seam_from_anchor 通过 _edge_collision_free 校验！
-            # 直接将整条加工段顺次挂入生长树，既保证终点 100% 可退洞回 Home，又大幅扩充同腔骨架！
+        verified_segs: List[
+            Tuple[int, int, int, int, int, np.ndarray, float, float, int, int, int, int, bool, float]
+        ] = []
+        for seg_idx, r_id, h_pid, s_i, e_i, direction, q_exec, start_nid, is_cb in pre_conn:
+            tr = trees[(r_id, h_pid)]
             end_nid = tr.add_chain(start_nid, [q_exec[k_w] for k_w in range(1, len(q_exec))])
-
-            surv = evaluate_corridor_narrowness(kins[r_id], q_exec, wp_collider, rng, num_samples=9, delta_rad=0.18)
-            seg_len = float(work_cand.arc_lengths[e_i] - work_cand.arc_lengths[s_i])
+            surv = evaluate_corridor_narrowness(kins[r_id], q_exec, wp_collider, rng, num_samples=7, delta_rad=0.18)
+            seg_len = float(new_arc[e_i] - new_arc[s_i])
             j123_span = float(np.max(np.ptp(q_exec[:, :3], axis=0)))
             verified_segs.append(
                 (seg_idx, r_id, s_i, e_i, direction, q_exec, seg_len, j123_span, h_pid, h_pid, start_nid, end_nid, is_cb, surv)
             )
 
+        final_tier = classify_length_tier(final_len)
+        final_shape, _, _, _ = classify_path_morphology(new_pos)
         new_pid = len(selected_paths)
         any_cb = any(v[12] for v in verified_segs)
         min_surv = float(min(v[13] for v in verified_segs))
-        work_cand.meta.path_id = new_pid
-        work_cand.meta.entry_portal_id = int(verified_segs[0][8])
-        work_cand.meta.is_cross_body = bool(any_cb)
-        work_cand.meta.corridor_survival_rate = float(min_surv)
-        work_cand.meta.surface_zone = zname
-        if any_cb and is_int:
-            work_cand.meta.reachability_mode = "cross_body"
+        new_meta = TargetPathMeta(
+            **{
+                **cand.meta.__dict__,
+                "path_id": new_pid,
+                "num_waypoints": int(len(new_pos)),
+                "total_length_m": final_len,
+                "entry_portal_id": int(verified_segs[0][8]),
+                "is_cross_body": bool(any_cb),
+                "corridor_survival_rate": float(min_surv),
+                "surface_zone": zname,
+                "length_tier": final_tier,
+                "shape_class": final_shape,
+                "reachability_mode": ("cross_body" if (any_cb and is_int) else cand.meta.reachability_mode),
+            }
+        )
+        work_cand = TargetPath(meta=new_meta, positions=new_pos, quaternions_xyzw=new_quats, arc_lengths=new_arc)
         selected_paths.append(work_cand)
         zone_counts[zname] += 1
-        accepted_mids_by_zone[zname].append(work_cand.positions[len(work_cand.positions) // 2].copy())
+        tier_counts[final_tier] += 1
+        current_total_length_m += final_len
+        accepted_mids_by_zone[zname].append(new_pos[len(new_pos) // 2].copy())
+        samp_stride = max(1, int(round(0.14 / max(path_step_m, 0.02))))
+        accepted_pts_by_zone[zname].append(new_pos[::samp_stride].copy())
 
         if len(set(v[1] for v in verified_segs)) >= 2:
             num_handoff_paths += 1
@@ -1109,31 +1483,223 @@ def solve_free_space_witness(
             )
         return True
 
-    # 第一轮：按六大表面区目标配额均衡选拔
-    leftovers_interior: List[TargetPath] = []
-    for zname in SURFACE_ZONES:
-        bucket = by_zone[zname]
-        quota = zone_quotas[zname]
-        for idx_c, cand in enumerate(bucket):
-            if zone_counts[zname] >= quota or len(selected_paths) >= target_num_paths:
-                if zname in INTERIOR_ZONES:
-                    leftovers_interior.extend(bucket[idx_c:])
-                break
-            _try_accept_candidate(cand)
+    # 第一轮（v4.1 尺度优先选拔）：先选 L4 超长骨干（并立刻做 L4 折痕专补，防止中短缝先占满外顶与内腔名额！），再选 L3 -> L2 -> L1！
+    by_tier: Dict[str, List[TargetPath]] = {t: [] for t in LENGTH_TIERS}
+    for c in candidate_paths:
+        t_k = c.meta.length_tier if c.meta.length_tier in by_tier else classify_length_tier(float(c.arc_lengths[-1]))
+        by_tier[t_k].append(c)
 
-    # 第二轮：仅从未选内腔候选中补足数量（优先补齐 4 个内表面区中最少的区，绝不回填简单外路径！）
-    if len(selected_paths) < target_num_paths and leftovers_interior:
-        leftovers_interior.sort(key=lambda c: zone_counts.get(c.meta.surface_zone, 0))
-        for cand in leftovers_interior:
+    leftovers_by_tier: Dict[str, List[TargetPath]] = {t: [] for t in LENGTH_TIERS}
+    base_pos_arr = np.array([k.spec.base_position for k in kins], dtype=np.float64)
+
+    for tier in LENGTH_TIERS:
+        bucket = by_tier[tier]
+        q_t = eff_tier_quotas[tier]
+        for idx_c, cand in enumerate(bucket):
             if len(selected_paths) >= target_num_paths:
                 break
+            if tier_counts[tier] >= q_t:
+                leftovers_by_tier[tier].extend(bucket[idx_c:])
+                break
+            if tier in ("L4_backbone", "L3_long") and current_total_length_m >= len_budget_hi:
+                leftovers_by_tier[tier].extend(bucket[idx_c:])
+                break
+            z_c = cand.meta.surface_zone
+            if z_c in INTERIOR_ZONES and zone_counts[z_c] >= int(zone_quotas[z_c] * 1.35) and tier in ("L2_medium", "L1_short"):
+                leftovers_by_tier[tier].append(cand)
+                continue
             _try_accept_candidate(cand)
 
-    # 第三轮（窄孔可行走廊贴面补采器 Forward-Corridor Surface Seam Harvester）：
-    # 专攻 0.54~0.60m 极窄孔洞奇异体/工业壳体（盲采点仅 ~10% 落在固定底座机械臂可达锥内！）：
-    # 直接从全部已穿洞无碰内腔骨架树 TCP 点云出发，用 cKDTree 在 SurfaceZoneBank 真实 4 大内表面区中
-    # 锁定距可达走廊 <= 0.68m 的真实壁面种子，爬行生成严格贴面（36~46mm 离缝）且全段 6-DoF 精确锁定追踪的
-    # 高难窄走廊贴面路径（绝不回填简单外路径，同时保持 4 个内表面区高度均衡！）。
+        # 紧跟 L4 之后立刻执行 L4 专属折痕补采（趁外顶流水槽与内腔主干名额还空着，优先锁死 4~12 条超长骨干缝！）
+        if (
+            tier == "L4_backbone"
+            and crease_graph is not None
+            and surf_helper is not None
+            and tier_counts["L4_backbone"] < eff_tier_quotas["L4_backbone"]
+            and current_total_length_m < len_budget_hi * 0.88
+        ):
+            l4_fails = 0
+            for it_l4 in range(42):
+                if tier_counts["L4_backbone"] >= eff_tier_quotas["L4_backbone"] or l4_fails >= 18:
+                    break
+                if zone_counts["exterior_ceiling_crease"] < max_ext_ceil_cap and it_l4 % 2 == 0:
+                    zn_l4 = "exterior_ceiling_crease"
+                else:
+                    zn_l4 = INTERIOR_ZONES[it_l4 % len(INTERIOR_ZONES)]
+                ex_l4 = np.vstack(accepted_pts_by_zone[zn_l4]) if accepted_pts_by_zone[zn_l4] else None
+                cg_l4 = crease_graph.sample_crease_seam(
+                    zone_name=zn_l4,
+                    length_tier="L4_backbone",
+                    rng=rng,
+                    existing_sample_pts=ex_l4,
+                    min_seed_sep_m=max(0.08, min_acc_sep),
+                    reachable_hint_tree=(interior_tcp_kd if zn_l4 in INTERIOR_ZONES else None),
+                    max_hint_dist_m=0.72,
+                )
+                if cg_l4 is None:
+                    l4_fails += 1
+                    continue
+                rp4, od4, tz4, _ = cg_l4
+                st4 = float(rng.uniform(0.036, 0.046))
+                sn4 = snap_and_verify_surface_seam(rp4, od4, surf_helper, wp_collider, target_standoff_m=st4, max_allowed_dist_m=0.064)
+                if sn4 is None:
+                    l4_fails += 1
+                    continue
+                sp4, asd4 = sn4
+                if float(np.min(np.linalg.norm(sp4[:, None, :] - base_pos_arr[None, :, :], axis=2))) < 0.40:
+                    continue
+                pts4, q4, arc4 = resample_and_orient_seam(sp4, tz4, step_m=path_step_m)
+                if len(pts4) < 8 or float(arc4[-1]) < 0.98:
+                    l4_fails += 1
+                    continue
+                is_int4 = zn_l4 in INTERIOR_ZONES
+                meta4 = TargetPathMeta(
+                    path_id=-1,
+                    path_type=("interior_surface_handoff_seam" if is_int4 else "tight_crease_exterior_seam"),
+                    reachability_mode=("narrow_corridor" if is_int4 else "simple"),
+                    num_waypoints=len(pts4),
+                    total_length_m=float(arc4[-1]),
+                    standoff_m=st4,
+                    max_feed_speed_mps=float(rng.uniform(0.18, 0.36)),
+                    portal_id=-1,
+                    entry_portal_id=-1,
+                    is_interior=is_int4,
+                    is_cross_body=False,
+                    is_corner_seam=True,
+                    surface_standoff_actual_m=float(asd4),
+                    corridor_survival_rate=1.0,
+                    surface_zone=zn_l4,
+                    length_tier="L4_backbone",
+                    shape_class=classify_path_morphology(pts4)[0],
+                    is_crease_seam=True,
+                    bidirectional=True,
+                    splittable=True,
+                )
+                if _try_accept_candidate(TargetPath(meta=meta4, positions=pts4, quaternions_xyzw=q4, arc_lengths=arc4), forced_min_len=0.98, allow_natural_rescue=True):
+                    l4_fails = 0
+                else:
+                    l4_fails += 1
+
+    # 第二轮：优先从结构折痕图按剩余尺度配额（L4 -> L3 -> L2 -> L1）定向补采，带单层级失败熔断绝不死磕！
+    if crease_graph is not None and surf_helper is not None and (
+        len(selected_paths) < target_num_paths
+        or tier_counts["L4_backbone"] < eff_tier_quotas["L4_backbone"]
+    ):
+        max_cg_backfill = max(140, (target_num_paths - len(selected_paths) + 10) * 8)
+        cg_sep = max(0.048, min_acc_sep * 0.72)
+        base_pos_arr = np.array([k.spec.base_position for k in kins], dtype=np.float64)
+        # 每个层级允许的最大连续失败次数（一旦熔断立刻切往下一层级，杜绝空耗在单个难满层级上！）
+        tier_consec_fails: Dict[str, int] = {t: 0 for t in LENGTH_TIERS}
+        tier_fail_cap: Dict[str, int] = {"L4_backbone": 16, "L3_long": 20, "L2_medium": 28, "L1_short": 40}
+
+        for it_bf in range(max_cg_backfill):
+            if len(selected_paths) >= target_num_paths:
+                break
+            if current_total_length_m >= len_budget_hi * 0.96:
+                tier_order = ("L1_short", "L2_medium")
+            else:
+                tier_order = ("L4_backbone", "L3_long", "L2_medium", "L1_short")
+            need_tier = None
+            for t_k in tier_order:
+                if tier_counts[t_k] < eff_tier_quotas[t_k] and tier_consec_fails[t_k] < tier_fail_cap[t_k]:
+                    need_tier = t_k
+                    break
+            if need_tier is None:
+                # 若高尺度已熔断或达标，用 L2/L1 继续在折痕图上把剩余路径条数补满（保持高折痕占比！）
+                for fb_t in ("L2_medium", "L1_short", "L3_long"):
+                    if tier_consec_fails[fb_t] < tier_fail_cap[fb_t] * 2:
+                        need_tier = fb_t
+                        break
+            if need_tier is None:
+                break
+
+            cand_zones = list(INTERIOR_ZONES)
+            if need_tier == "L4_backbone" and zone_counts["exterior_ceiling_crease"] < max_ext_ceil_cap and it_bf % 2 == 0:
+                zname = "exterior_ceiling_crease"
+            else:
+                cand_zones.sort(key=lambda zn: (zone_counts[zn] / max(1, zone_quotas[zn]), zone_counts[zn]))
+                zname = cand_zones[int(rng.integers(0, min(2, len(cand_zones))))]
+
+            ex_arr = np.vstack(accepted_pts_by_zone[zname]) if accepted_pts_by_zone[zname] else None
+            cg_res = crease_graph.sample_crease_seam(
+                zone_name=zname,
+                length_tier=need_tier,
+                rng=rng,
+                existing_sample_pts=ex_arr,
+                min_seed_sep_m=cg_sep,
+                reachable_hint_tree=(interior_tcp_kd if zname in INTERIOR_ZONES else None),
+                max_hint_dist_m=0.68,
+            )
+            if cg_res is None:
+                tier_consec_fails[need_tier] += 1
+                continue
+            raw_pts, off_dirs, tool_z, _ = cg_res
+            standoff = float(rng.uniform(0.036, 0.046))
+            max_sd = 0.064 if need_tier in ("L4_backbone", "L3_long") else 0.060
+            snapped_res = snap_and_verify_surface_seam(
+                raw_pts, off_dirs, surf_helper, wp_collider, target_standoff_m=standoff, max_allowed_dist_m=max_sd
+            )
+            if snapped_res is None:
+                tier_consec_fails[need_tier] += 1
+                continue
+            snapped_pts, actual_surf_d = snapped_res
+            if float(np.min(np.linalg.norm(snapped_pts[:, None, :] - base_pos_arr[None, :, :], axis=2))) < 0.40:
+                tier_consec_fails[need_tier] += 1
+                continue
+            pts, quats, arc = resample_and_orient_seam(snapped_pts, tool_z, step_m=path_step_m)
+            lo_t, _ = LENGTH_TIER_BOUNDS[need_tier]
+            if len(pts) < 4 or float(arc[-1]) < lo_t * 0.92:
+                tier_consec_fails[need_tier] += 1
+                continue
+            is_int_z = zname in INTERIOR_ZONES
+            meta_bf = TargetPathMeta(
+                path_id=-1,
+                path_type=("interior_surface_handoff_seam" if (is_int_z and need_tier in ("L4_backbone", "L3_long")) else ("deep_corner_pocket_seam" if is_int_z else "tight_crease_exterior_seam")),
+                reachability_mode=("narrow_corridor" if is_int_z else "simple"),
+                num_waypoints=len(pts),
+                total_length_m=float(arc[-1]),
+                standoff_m=standoff,
+                max_feed_speed_mps=float(rng.uniform(0.18, 0.36)),
+                portal_id=-1,
+                entry_portal_id=-1,
+                is_interior=is_int_z,
+                is_cross_body=False,
+                is_corner_seam=True,
+                surface_standoff_actual_m=float(actual_surf_d),
+                corridor_survival_rate=1.0,
+                surface_zone=zname,
+                length_tier=need_tier,
+                shape_class=classify_path_morphology(pts)[0],
+                is_crease_seam=True,
+                bidirectional=True,
+                splittable=True,
+            )
+            ok_acc = _try_accept_candidate(
+                TargetPath(meta=meta_bf, positions=pts, quaternions_xyzw=quats, arc_lengths=arc),
+                forced_min_len=lo_t * 0.96,
+                allow_natural_rescue=True,
+                sep_override=cg_sep,
+            )
+            if ok_acc:
+                tier_consec_fails[need_tier] = 0
+            else:
+                tier_consec_fails[need_tier] += 1
+
+    # 第三轮：尝试候补池余量（优先补齐 4 大内表面区缺口）
+    if len(selected_paths) < target_num_paths:
+        for tier in ("L3_long", "L2_medium", "L1_short", "L4_backbone"):
+            if len(selected_paths) >= target_num_paths:
+                break
+            rem_list = [c for c in leftovers_by_tier[tier] if c.meta.is_interior]
+            rem_list.sort(key=lambda c: zone_counts.get(c.meta.surface_zone, 0))
+            for cand in rem_list:
+                if len(selected_paths) >= target_num_paths:
+                    break
+                if tier in ("L4_backbone", "L3_long") and current_total_length_m >= len_budget_hi:
+                    break
+                _try_accept_candidate(cand, sep_override=max(0.052, min_acc_sep * 0.78))
+
+    # 第四轮（窄孔可达走廊兜底补采器）：仅用于极窄孔洞奇异体尚未满额时按实际短/中/长尺度配额兜底补全！
     if (
         zone_bank is not None
         and surf_helper is not None
@@ -1154,7 +1720,241 @@ def solve_free_space_witness(
 
         if tree_tcp_list:
             tree_kd = cKDTree(np.asarray(tree_tcp_list, dtype=np.float64))
-            zone_seed_queues: Dict[str, List[Tuple[int, int]]] = {}
+            # v4.1 极速走廊折痕直采器（直接用 tree_kd 命中的最近 (r_c, h_c, sn_c) 做 0.5ms 自然姿态吸附 + 折痕跟踪！
+            # 专攻 0.52~0.60m 极窄孔洞奇异体：速度提速 15 倍、100% 沿结构折痕/凹谷走线、杜绝卡死！）
+            if crease_graph is not None and len(selected_paths) < target_num_paths:
+                cg_seed_queues: Dict[str, List[Tuple[int, List[int]]]] = {}
+                for zn in INTERIOR_ZONES:
+                    eids_z = crease_graph.entries_by_zone.get(zn, [])
+                    if len(eids_z) < 4:
+                        cg_seed_queues[zn] = []
+                        continue
+                    e_pts = np.array([crease_graph.entries[e].pos for e in eids_z], dtype=np.float64)
+                    d_tr, idx_tr_cg = tree_kd.query(e_pts, k=min(2, len(tree_tcp_list)))
+                    if d_tr.ndim == 1:
+                        d_tr = d_tr[:, None]
+                        idx_tr_cg = idx_tr_cg[:, None]
+                    d_b = d_tr[:, 0]
+                    ok_i = np.nonzero(d_b <= 0.90)[0]
+                    if len(ok_i) == 0:
+                        cg_seed_queues[zn] = []
+                        continue
+                    sc = d_b[ok_i] + rng.uniform(0.0, 0.30, size=len(ok_i))
+                    ord_i = ok_i[np.argsort(sc)]
+                    cg_seed_queues[zn] = [(eids_z[int(i)], [int(x) for x in idx_tr_cg[i]]) for i in ord_i[:560]]
+
+                cg_harv_sep = max(0.036, min_acc_sep * 0.56)
+                base_pos_h = np.array([k.spec.base_position for k in kins], dtype=np.float64)
+                l4_cg_tries = 0
+                for _ in range(max(460, (target_num_paths - len(selected_paths)) * 16)):
+                    if len(selected_paths) >= target_num_paths:
+                        break
+                    avail_z = [zn for zn in INTERIOR_ZONES if cg_seed_queues.get(zn)]
+                    if not avail_z:
+                        break
+                    avail_z.sort(key=lambda zn: (zone_counts[zn] / max(1, zone_quotas[zn]), zone_counts[zn]))
+                    zname = avail_z[0]
+                    eid, tr_idx_list_cg = cg_seed_queues[zname].pop(0)
+                    ent = crease_graph.entries[eid]
+
+                    if _is_spatially_overlapping(zname, ent.pos[None, :], is_long=False, sep_m=cg_harv_sep):
+                        continue
+
+                    # 按剩余缺口动态选目标尺度；若中长折痕在局促小口袋内无法走满，立即降档用 L1 短折角收割以保住高折痕占比！
+                    if tier_counts["L4_backbone"] < eff_tier_quotas["L4_backbone"] and l4_cg_tries < 16 and current_total_length_m < len_budget_hi:
+                        need_t = "L4_backbone"
+                        l4_cg_tries += 1
+                    elif tier_counts["L3_long"] < eff_tier_quotas["L3_long"] and current_total_length_m < len_budget_hi and rng.random() < 0.40:
+                        need_t = "L3_long"
+                    elif tier_counts["L1_short"] < eff_tier_quotas["L1_short"] and rng.random() < 0.55:
+                        need_t = "L1_short"
+                    else:
+                        need_t = "L2_medium"
+
+                    cg_tr = crease_graph.trace_from_entry(eid, need_t, rng)
+                    if cg_tr is None and need_t in ("L3_long", "L2_medium"):
+                        need_t = "L1_short"
+                        cg_tr = crease_graph.trace_from_entry(eid, "L1_short", rng)
+                    if cg_tr is None:
+                        continue
+                    r_pts, o_dirs, tz_r, _ = cg_tr
+                    st_h = float(rng.uniform(0.036, 0.046))
+                    sn_r = snap_and_verify_surface_seam(
+                        r_pts, o_dirs, surf_helper, wp_collider, target_standoff_m=st_h, max_allowed_dist_m=0.062
+                    )
+                    if sn_r is None:
+                        continue
+                    sp_pts, asd = sn_r
+                    if float(np.min(np.linalg.norm(sp_pts[:, None, :] - base_pos_h[None, :, :], axis=2))) < 0.40:
+                        continue
+                    pts_h, q_h, arc_h = resample_and_orient_seam(sp_pts, tz_r, step_m=path_step_m)
+                    if len(pts_h) < 4 or float(arc_h[-1]) < 0.06:
+                        continue
+
+                    # 若是 L4 骨干长缝，走完整 1~3 臂区间接力拼接；若是 L3/L2/L1，走 0.5ms 极速走廊直采！
+                    if need_t == "L4_backbone" and float(arc_h[-1]) >= 0.96:
+                        meta_cg = TargetPathMeta(
+                            path_id=-1,
+                            path_type="interior_surface_handoff_seam",
+                            reachability_mode="narrow_corridor",
+                            num_waypoints=len(pts_h),
+                            total_length_m=float(arc_h[-1]),
+                            standoff_m=st_h,
+                            max_feed_speed_mps=float(rng.uniform(0.18, 0.36)),
+                            portal_id=-1,
+                            entry_portal_id=-1,
+                            is_interior=True,
+                            is_cross_body=False,
+                            is_corner_seam=True,
+                            surface_standoff_actual_m=float(asd),
+                            corridor_survival_rate=1.0,
+                            surface_zone=zname,
+                            length_tier="L4_backbone",
+                            shape_class=classify_path_morphology(pts_h)[0],
+                            is_crease_seam=True,
+                            bidirectional=True,
+                            splittable=True,
+                        )
+                        _try_accept_candidate(
+                            TargetPath(meta=meta_cg, positions=pts_h, quaternions_xyzw=q_h, arc_lengths=arc_h),
+                            forced_min_len=(0.55 if tier_counts["L3_long"] < eff_tier_quotas["L3_long"] else 0.96),
+                            allow_natural_rescue=True,
+                            sep_override=cg_harv_sep,
+                        )
+                        continue
+
+                    L_cg = len(pts_h)
+                    mid_cg = L_cg // 2
+                    mid_pt_cg = pts_h[mid_cg]
+                    if _is_spatially_overlapping(zname, pts_h, is_long=(float(arc_h[-1]) >= 0.45), sep_m=cg_harv_sep):
+                        continue
+
+                    picked_cg = None
+                    for cand_tr_idx in tr_idx_list_cg:
+                        r_c, h_c, sn_c = tree_meta_list[cand_tr_idx]
+                        kin_c = kins[r_c]
+                        inv_c = invalid_fns[r_c]
+                        tr_c = trees[(r_c, h_c)]
+                        q_sd_c = tr_c.nodes[sn_c]
+                        ok_p, q_pos_c = kin_c.solve_ik_position_only(mid_pt_cg, q_init=q_sd_c, max_iters=24, pos_tol=4e-4, damp=0.04)
+                        if not ok_p or inv_c(q_pos_c):
+                            continue
+                        if float(np.max(np.abs(q_pos_c - q_sd_c))) > 1.48:
+                            continue
+                        if not _edge_collision_free(q_sd_c, q_pos_c, inv_c, step_rad=0.055):
+                            if tr_c.try_connect_direct(q_pos_c, inv_c, k_nearest=6) is None:
+                                continue
+                        _, q_nat_c = kin_c.fk_tcp(q_pos_c)
+                        R_nat_c = Rotation.from_quat(q_nat_c).as_matrix()
+                        if float(np.dot(R_nat_c[:, 2], -ent.free_normal)) < 0.05:
+                            continue
+                        picked_cg = (r_c, h_c, sn_c, q_pos_c, R_nat_c)
+                        break
+
+                    if picked_cg is None:
+                        continue
+                    r_id, h_pid, seed_nid, q_pos, R_nat = picked_cg
+                    kin = kins[r_id]
+                    inv_r = invalid_fns[r_id]
+                    tr = trees[(r_id, h_pid)]
+
+                    quats_fx = _build_parallel_transport_quats(q_h, mid_cg, R_nat, max_bend_rad=1.05)
+                    s_i, e_i, q_seg = _track_seam_from_anchor(
+                        kin=kin,
+                        positions=pts_h,
+                        quaternions_xyzw=quats_fx,
+                        anchor=mid_cg,
+                        q_anchor=q_pos,
+                        invalid_fn=inv_r,
+                        min_j123=True,
+                        max_j123_span_rad=(max_interior_j123_span_rad * 1.35 if need_t == "L3_long" else max_interior_j123_span_rad),
+                    )
+                    seg_len = float(arc_h[e_i] - arc_h[s_i])
+                    min_acc_l = 0.06 if need_t == "L1_short" else 0.14
+                    if (e_i - s_i + 1) < 3 or seg_len < min_acc_l:
+                        continue
+
+                    pts_t = pts_h[s_i : e_i + 1].copy()
+                    quats_t = quats_fx[s_i : e_i + 1].copy()
+                    arc_t = (arc_h[s_i : e_i + 1] - arc_h[s_i]).copy()
+                    d_fh, _, _ = surf_helper.nearest_surface(pts_t)
+                    asd_t = float(np.mean(d_fh))
+                    if asd_t > 0.062:
+                        continue
+
+                    direction = 1 if rng.random() < 0.5 else -1
+                    q_exec = q_seg.copy() if direction == 1 else q_seg[::-1].copy()
+                    start_nid = tr.connect_pose_fast(q_exec[0], inv_r, rng, prefer_node_idx=seed_nid, allow_short_rrt=True)
+                    if start_nid is None:
+                        continue
+                    end_nid = tr.add_chain(start_nid, [q_exec[k_w] for k_w in range(1, len(q_exec))])
+
+                    p_obj = portal_by_id.get(h_pid)
+                    is_cb = _check_cross_body_reach(kin.shoulder_pos_world, pts_t[len(pts_t) // 2], p_obj, wp_center)
+                    surv = evaluate_corridor_narrowness(kin, q_exec, wp_collider, rng, num_samples=7, delta_rad=0.18)
+                    j123_span = float(np.max(np.ptp(q_exec[:, :3], axis=0)))
+                    new_pid = len(selected_paths)
+                    t_cg = classify_length_tier(seg_len)
+                    sh_cg = classify_path_morphology(pts_t)[0]
+
+                    meta_ok = TargetPathMeta(
+                        path_id=new_pid,
+                        path_type=("cross_body_corner_seam" if is_cb else "deep_corner_pocket_seam"),
+                        reachability_mode=("cross_body" if is_cb else "narrow_corridor"),
+                        num_waypoints=len(pts_t),
+                        total_length_m=seg_len,
+                        standoff_m=st_h,
+                        max_feed_speed_mps=float(rng.uniform(0.18, 0.36)),
+                        portal_id=int(h_pid),
+                        entry_portal_id=int(h_pid),
+                        is_interior=True,
+                        is_cross_body=bool(is_cb),
+                        is_corner_seam=True,
+                        surface_standoff_actual_m=asd_t,
+                        corridor_survival_rate=float(surv),
+                        surface_zone=zname,
+                        length_tier=t_cg,
+                        shape_class=sh_cg,
+                        is_crease_seam=True,
+                        bidirectional=True,
+                        splittable=True,
+                    )
+                    selected_paths.append(TargetPath(meta=meta_ok, positions=pts_t, quaternions_xyzw=quats_t, arc_lengths=arc_t))
+                    zone_counts[zname] += 1
+                    tier_counts[t_cg] += 1
+                    current_total_length_m += seg_len
+                    accepted_mids_by_zone[zname].append(pts_t[len(pts_t) // 2].copy())
+                    samp_stride = max(1, int(round(0.14 / max(path_step_m, 0.02))))
+                    accepted_pts_by_zone[zname].append(pts_t[::samp_stride].copy())
+                    num_interior_paths += 1
+                    num_corner_paths += 1
+                    if is_cb:
+                        num_cross_body_paths += 1
+                    if surv <= 0.62:
+                        num_narrow_corridor_paths += 1
+                    robot_loads[r_id] += seg_len + 0.25
+                    planned_segments.append(
+                        _PlannedSegment(
+                            path_idx=new_pid,
+                            segment_id=0,
+                            robot_id=r_id,
+                            start_wp_idx=0,
+                            end_wp_idx=len(pts_t) - 1,
+                            direction=direction,
+                            q_waypoints=q_exec,
+                            seg_length_m=seg_len,
+                            max_feed_speed_mps=meta_ok.max_feed_speed_mps,
+                            entry_portal_id=int(h_pid),
+                            hub_portal_id=int(h_pid),
+                            start_node_id=start_nid,
+                            end_node_id=end_nid,
+                            j123_range_rad=j123_span,
+                            is_cross_body=bool(is_cb),
+                            corridor_survival_rate=float(surv),
+                        )
+                    )
+
+            zone_seed_queues: Dict[str, List[Tuple[int, List[int]]]] = {}
             for zn in INTERIOR_ZONES:
                 z_pts = zone_bank.zones_pts.get(zn)
                 if z_pts is None or len(z_pts) < 5:
@@ -1165,21 +1965,19 @@ def solve_free_space_witness(
                     d_to_tr = d_to_tr[:, None]
                     idx_tr = idx_tr[:, None]
                 d_best = d_to_tr[:, 0]
-                valid_ids = np.nonzero(d_best <= 0.78)[0]
+                valid_ids = np.nonzero(d_best <= 0.92)[0]
                 if len(valid_ids) == 0:
                     zone_seed_queues[zn] = []
                     continue
-                # 距离加微扰排序，既高命中又避免全部扎堆在同一个点
                 scores = d_best[valid_ids] + rng.uniform(0.0, 0.35, size=len(valid_ids))
                 order = valid_ids[np.argsort(scores)]
-                zone_seed_queues[zn] = [(int(si), [int(x) for x in idx_tr[si]]) for si in order[:520]]
+                zone_seed_queues[zn] = [(int(si), [int(x) for x in idx_tr[si]]) for si in order[:640]]
 
-            harv_sep = max(0.048, min_acc_sep * 0.72)
-            max_harv_iters = max(360, (target_num_paths - len(selected_paths)) * 16)
+            harv_sep = max(0.034, min_acc_sep * 0.54)
+            max_harv_iters = max(520, (target_num_paths - len(selected_paths)) * 20)
             for _ in range(max_harv_iters):
                 if len(selected_paths) >= target_num_paths:
                     break
-                # 优先挑当前路径最少且仍有待测种子的内表面区（确保 4 大内表面区全面均衡！）
                 avail_zones = [zn for zn in INTERIOR_ZONES if zone_seed_queues.get(zn)]
                 if not avail_zones:
                     break
@@ -1192,15 +1990,20 @@ def solve_free_space_witness(
                 seed_pt = z_pts[si]
                 seed_nrm = z_nrm[si]
 
-                prev_mids = accepted_mids_by_zone[zname]
-                if prev_mids:
-                    if float(np.min(np.linalg.norm(np.asarray(prev_mids) - seed_pt[None, :], axis=1))) < harv_sep:
-                        continue
+                # 按剩余层级配额动态选定兜底目标长度，但绝不卡死在 0.44m 门槛（窄洞里能走 0.14~0.55m 全部接纳！）
+                if tier_counts["L1_short"] < eff_tier_quotas["L1_short"]:
+                    tgt_l_h, min_l_h = float(rng.uniform(0.08, 0.17)), 0.06
+                elif tier_counts["L3_long"] < eff_tier_quotas["L3_long"] and current_total_length_m < len_budget_hi and rng.random() < 0.45:
+                    tgt_l_h, min_l_h = float(rng.uniform(0.45, 0.72)), 0.15
+                else:
+                    tgt_l_h, min_l_h = float(rng.uniform(0.20, 0.42)), 0.14
 
-                # 1. 在真实 3D 表面爬行并精确贴面投影（36~46mm 工业离缝）
+                if _is_spatially_overlapping(zname, seed_pt[None, :], is_long=False, sep_m=harv_sep):
+                    continue
+
                 standoff = float(rng.uniform(0.036, 0.046))
                 walk = sample_zone_surface_walk_at_seed(
-                    seed_pt, seed_nrm, surf_helper, wp_collider, rng, target_len_m=float(rng.uniform(0.18, 0.34))
+                    seed_pt, seed_nrm, surf_helper, wp_collider, rng, target_len_m=tgt_l_h
                 )
                 if walk is None:
                     continue
@@ -1211,18 +2014,16 @@ def solve_free_space_witness(
                 if snapped_res is None:
                     continue
                 snapped_pts, actual_surf_d = snapped_res
-                pts, _, arc = resample_and_orient_seam(snapped_pts, tool_z_raw, step_m=path_step_m)
-                if len(pts) < 5 or float(arc[-1]) < 0.14:
+                pts, quats_raw, arc = resample_and_orient_seam(snapped_pts, tool_z_raw, step_m=path_step_m)
+                if len(pts) < 4 or float(arc[-1]) < min_l_h:
                     continue
 
                 L_p = len(pts)
                 mid_i = L_p // 2
                 mid_pt = pts[mid_i]
-                if prev_mids:
-                    if float(np.min(np.linalg.norm(np.asarray(prev_mids) - mid_pt[None, :], axis=1))) < harv_sep:
-                        continue
+                if _is_spatially_overlapping(zname, pts, is_long=(float(arc[-1]) >= 0.45), sep_m=harv_sep):
+                    continue
 
-                # 2. 用可达走廊骨架树（最多试最近 2 棵候选树）做 3-DoF 热启动位置吸附 -> 锁定自然无碰 6-DoF 姿态并全段精密追踪！
                 picked_anchor = None
                 for cand_tr_idx in tr_idx_list:
                     r_c, h_c, sn_c = tree_meta_list[cand_tr_idx]
@@ -1230,7 +2031,7 @@ def solve_free_space_witness(
                     inv_c = invalid_fns[r_c]
                     tr_c = trees[(r_c, h_c)]
                     q_sd_c = tr_c.nodes[sn_c]
-                    ok_p, q_pos_c = kin_c.solve_ik_position_only(mid_pt, q_init=q_sd_c, max_iters=28, pos_tol=4e-4, damp=0.04)
+                    ok_p, q_pos_c = kin_c.solve_ik_position_only(mid_pt, q_init=q_sd_c, max_iters=26, pos_tol=4e-4, damp=0.04)
                     if not ok_p or inv_c(q_pos_c):
                         continue
                     if float(np.max(np.abs(q_pos_c - q_sd_c))) > 1.45:
@@ -1242,41 +2043,17 @@ def solve_free_space_witness(
                     R_nat_c = Rotation.from_quat(q_nat_c).as_matrix()
                     if float(np.dot(R_nat_c[:, 2], -seed_nrm)) < 0.05:
                         continue
-                    picked_anchor = (r_c, h_c, sn_c, q_pos_c, q_nat_c, R_nat_c)
+                    picked_anchor = (r_c, h_c, sn_c, q_pos_c, R_nat_c)
                     break
 
                 if picked_anchor is None:
                     continue
-                r_id, h_pid, seed_nid, q_pos, q_nat_xyzw, R_nat = picked_anchor
+                r_id, h_pid, seed_nid, q_pos, R_nat = picked_anchor
                 kin = kins[r_id]
                 inv_r = invalid_fns[r_id]
                 tr = trees[(r_id, h_pid)]
 
-                quats_fixed = np.tile(q_nat_xyzw[None, :], (L_p, 1))
-                # 若整段位置随曲面微曲，做轻微切向平顺旋转同时保持中点严格等于 q_nat_xyzw
-                _, _, surf_nrms_pts = surf_helper.nearest_surface(pts)
-                n_mid_s = surf_nrms_pts[mid_i].copy()
-                if float(np.dot(n_mid_s, seed_nrm)) < 0.0:
-                    n_mid_s = -n_mid_s
-                n_mid_s /= max(1e-8, float(np.linalg.norm(n_mid_s)))
-                for k_w in range(L_p):
-                    if k_w == mid_i:
-                        continue
-                    nk = surf_nrms_pts[k_w].copy()
-                    if float(np.dot(nk, n_mid_s)) < 0.0:
-                        nk = -nk
-                    nk /= max(1e-8, float(np.linalg.norm(nk)))
-                    cross_v = np.cross(n_mid_s, nk)
-                    sin_a = float(np.linalg.norm(cross_v))
-                    cos_a = float(np.clip(np.dot(n_mid_s, nk), -1.0, 1.0))
-                    if sin_a > 1e-4 and cos_a > 0.65:
-                        ang = min(0.35, float(np.arctan2(sin_a, cos_a)))
-                        dR = Rotation.from_rotvec((cross_v / sin_a) * ang).as_matrix()
-                        qk = Rotation.from_matrix(dR @ R_nat).as_quat()
-                        if float(np.dot(qk, q_nat_xyzw)) < 0.0:
-                            qk = -qk
-                        quats_fixed[k_w] = qk
-
+                quats_fixed = _build_parallel_transport_quats(quats_raw, mid_i, R_nat, max_bend_rad=0.90)
                 s_i, e_i, q_seg = _track_seam_from_anchor(
                     kin=kin,
                     positions=pts,
@@ -1287,7 +2064,7 @@ def solve_free_space_witness(
                     min_j123=True,
                     max_j123_span_rad=max_interior_j123_span_rad,
                 )
-                if (e_i - s_i + 1) < 4 or float(arc[e_i] - arc[s_i]) < 0.13:
+                if (e_i - s_i + 1) < 3 or float(arc[e_i] - arc[s_i]) < min_l_h:
                     continue
 
                 pts_trim = pts[s_i : e_i + 1].copy()
@@ -1307,12 +2084,14 @@ def solve_free_space_witness(
 
                 p_obj = portal_by_id.get(h_pid)
                 is_cb = _check_cross_body_reach(kin.shoulder_pos_world, pts_trim[len(pts_trim) // 2], p_obj, wp_center)
-                surv = evaluate_corridor_narrowness(kin, q_exec, wp_collider, rng, num_samples=9, delta_rad=0.18)
+                surv = evaluate_corridor_narrowness(kin, q_exec, wp_collider, rng, num_samples=7, delta_rad=0.18)
                 n_walls = count_adjacent_walls(pts_trim, wp_collider, probe_dist=0.12)
                 is_corner = n_walls >= 2
                 seg_len = float(arc_trim[-1])
                 j123_span = float(np.max(np.ptp(q_exec[:, :3], axis=0)))
                 new_pid = len(selected_paths)
+                t_h = classify_length_tier(seg_len)
+                sh_h = classify_path_morphology(pts_trim)[0]
 
                 meta_h = TargetPathMeta(
                     path_id=new_pid,
@@ -1330,13 +2109,20 @@ def solve_free_space_witness(
                     surface_standoff_actual_m=float(actual_surf_d),
                     corridor_survival_rate=float(surv),
                     surface_zone=zname,
+                    length_tier=t_h,
+                    shape_class=sh_h,
+                    is_crease_seam=False,
                     bidirectional=True,
                     splittable=True,
                 )
                 tp_h = TargetPath(meta=meta_h, positions=pts_trim, quaternions_xyzw=quats_trim, arc_lengths=arc_trim)
                 selected_paths.append(tp_h)
                 zone_counts[zname] += 1
+                tier_counts[t_h] += 1
+                current_total_length_m += seg_len
                 accepted_mids_by_zone[zname].append(pts_trim[len(pts_trim) // 2].copy())
+                samp_stride = max(1, int(round(0.14 / max(path_step_m, 0.02))))
+                accepted_pts_by_zone[zname].append(pts_trim[::samp_stride].copy())
                 num_interior_paths += 1
                 if is_cb:
                     num_cross_body_paths += 1

@@ -24,6 +24,7 @@ from typing import List, Optional
 import numpy as np
 import trimesh
 
+from ..paths.crease_graph import classify_length_tier, classify_path_morphology
 from ..paths.surface_seams import SurfaceQueryHelper
 from ..robot.kinematics import RobotKinematics, pose_error
 from ..schema import (
@@ -274,12 +275,25 @@ def verify_scene_from_disk(
     if makespan <= 0.0:
         reasons.append("witness_makespan 非法")
 
-    # 5. 独立从磁盘视觉网格复核全部路径贴面距离（mm）与可行走廊存活率统计
+    # 5. 独立从磁盘视觉网格复核全部路径贴面距离（mm）、可行走廊存活率以及 v4.1 尺度/折痕形态指标
     surf_q = SurfaceQueryHelper(vis_mesh, num_samples=20000, seed=101)
     path_surf_dists_mm: List[float] = []
+    tot_len_v = 0.0
+    non_str_len_v = 0.0
+    l4_len_v = 0.0
+    crease_cnt_v = 0
     for p in paths:
         d_s, _, _ = surf_q.nearest_surface(p.positions)
         path_surf_dists_mm.append(float(np.mean(d_s)) * 1000.0)
+        pl_v = float(np.sum(np.linalg.norm(np.diff(p.positions, axis=0), axis=1)))
+        tot_len_v += pl_v
+        if classify_length_tier(pl_v) == "L4_backbone":
+            l4_len_v += pl_v
+        sc_v, _, _, _ = classify_path_morphology(p.positions)
+        if sc_v != "straight":
+            non_str_len_v += pl_v
+        if bool(getattr(p.meta, "is_crease_seam", False)):
+            crease_cnt_v += 1
     avg_surf_mm = float(np.mean(path_surf_dists_mm)) if path_surf_dists_mm else 0.0
     surv_list = [float(a.corridor_survival_rate) for a in assignments]
     avg_surv = float(np.mean(surv_list)) if surv_list else 1.0
@@ -304,5 +318,8 @@ def verify_scene_from_disk(
         avg_path_surface_dist_mm=avg_surf_mm,
         avg_corridor_survival_rate=avg_surv,
         zone_coverage_ok=True,
+        non_straight_length_ratio=float(non_str_len_v / max(tot_len_v, 1e-6)),
+        crease_seam_ratio=float(crease_cnt_v / max(1, len(paths))),
+        long_backbone_length_ratio=float(l4_len_v / max(tot_len_v, 1e-6)),
         failure_reasons=reasons,
     )

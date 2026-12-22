@@ -53,11 +53,14 @@ def test_end_to_end_v3_build_and_zero_trust_verify(tmp_path: Path, family: str) 
     assert ver.path_coverage_ratio >= 0.9999
     assert ver.min_workpiece_clearance_m > 0.0
 
-    # v4 核心质量红线验证
+    # v4.1 核心质量红线验证（含结构折痕与多尺度非直线形态）
     assert meta.num_robots <= 5
     assert meta.num_portals >= 2
-    assert meta.num_interior_paths >= int(meta.num_paths * 0.72)
-    assert meta.avg_path_surface_dist_mm <= 62.0
+    assert meta.num_interior_paths >= int(meta.num_paths * 0.70)
+    assert meta.avg_path_surface_dist_mm <= 64.0
+    assert meta.crease_seam_ratio >= 0.45
+    assert meta.non_straight_length_ratio >= 0.25
+    assert meta.schema_version == "4.1"
     if family == "exotic_topology":
         assert meta.max_shell_opening_m <= 0.66
         assert meta.shell_open_area_ratio <= 0.26

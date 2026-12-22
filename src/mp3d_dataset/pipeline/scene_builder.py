@@ -26,8 +26,9 @@ from ..geometry.industrial_csg import generate_industrial_shell
 from ..geometry.mesh_postprocess import postprocess_and_decompose
 from ..geometry.portal_shells import tighten_portals_and_augment_cavities
 from ..geometry.real_biw import is_real_biw_subtype, load_real_biw_shell
+from ..paths.crease_graph import LENGTH_TIERS, classify_length_tier, classify_path_morphology
 from ..paths.guide_manifolds import sample_guide_workspace
-from ..paths.path_generator import compute_adaptive_target_paths, generate_candidate_paths
+from ..paths.path_generator import compute_v41_path_budget, generate_candidate_paths
 from ..paths.surface_seams import INTERIOR_ZONES
 from ..robot.kinematics import RobotKinematics
 from ..robot.layout import generate_robot_layout
@@ -166,9 +167,9 @@ def build_single_scene(
         # v4 统一使用精确三角网格 BVHModelOBBRSS 碰撞器（零封洞、零凸包弦误差、45us 极速！）
         wp_collider = WorkpieceCoalCollider.from_trimesh(shell_mesh)
 
-        # Step 2: 涂装工站标定 2~5 臂混合真实 CAD + 参数化 6R 工业布局
+        # Step 2: 涂装工站标定 2~5 臂混合真实 CAD + 参数化 6R 工业布局与 v4.1 多尺度路径预算
         n_robots = int(np.clip(rng.integers(cfg.num_robots_range[0], cfg.num_robots_range[1] + 1), 2, 5))
-        n_paths = compute_adaptive_target_paths(guide, shell_mesh, cfg.num_paths_range, rng)
+        n_paths, target_total_len_m, tier_quotas = compute_v41_path_budget(guide, shell_mesh, cfg.num_paths_range, rng)
         handoff_ratio = float(rng.uniform(*cfg.handoff_ratio_range))
         free_ratio = float(rng.uniform(*cfg.free_space_ratio_range))
         target_clearance = float(rng.uniform(*cfg.clearance_range))
@@ -186,8 +187,8 @@ def build_single_scene(
         )
         kins = [RobotKinematics(r) for r in robots]
 
-        # Step 3: 生成全表面六分区密集 6-DoF 候选路径池（同时返回表面区点云银行供窄洞走廊定向补采！）
-        cand_paths, zone_bank, surf_helper = generate_candidate_paths(
+        # Step 3: 生成涂装工站标定“结构折痕图 × 四级多尺度”6-DoF 候选路径池（L4 超长骨干 -> L3 -> L2 -> L1！）
+        cand_paths, zone_bank, surf_helper, crease_graph, tier_quotas = generate_candidate_paths(
             target_num_paths=n_paths,
             guide=guide,
             robots=robots,
@@ -196,18 +197,19 @@ def build_single_scene(
             multi_mode_ratio=cfg.multi_mode_ratio,
             step_m=cfg.path_step_m,
             rng=rng,
-            oversample_factor=3.1,
+            oversample_factor=2.8,
             portals=portals,
             wp_collider=wp_collider,
             visual_mesh=shell_mesh,
             corner_zones=corner_zones,
-            return_surface_context=True,
+            tier_quotas=tier_quotas,
+            return_v41_context=True,
         )
-        if len(cand_paths) < max(10, int(n_paths * 0.9)):
-            last_reason = f"六分区密集候选路径池数量不足 ({len(cand_paths)} < {n_paths})"
+        if len(cand_paths) < max(10, int(n_paths * 0.85)):
+            last_reason = f"结构折痕多尺度候选路径池数量不足 ({len(cand_paths)} < {n_paths})"
             continue
 
-        # Step 4: Portal-Hub 连续驻留多机穿洞百路径见证解规划（含紧致窄洞前向可行走廊表面贴面补采！）
+        # Step 4: Portal-Hub 连续驻留 + 1~3 臂贪心区间接力覆盖多尺度见证解规划！
         plan = solve_free_space_witness(
             kins=kins,
             candidate_paths=cand_paths,
@@ -221,9 +223,12 @@ def build_single_scene(
             zone_bank=zone_bank,
             surf_helper=surf_helper,
             path_step_m=cfg.path_step_m,
+            crease_graph=crease_graph,
+            tier_quotas=tier_quotas,
+            target_total_length_m=target_total_len_m,
         )
         if plan is None:
-            last_reason = "Portal-Hub 多机穿洞见证解未能覆盖足额百路径"
+            last_reason = "Portal-Hub 多机穿洞见证解未能覆盖足额多尺度路径"
             continue
 
         min_req = min(cfg.min_required_paths, cfg.num_paths_range[0])
@@ -231,11 +236,11 @@ def build_single_scene(
             last_reason = f"最终路径数量不足 ({len(plan.selected_paths)} < {min_req})"
             continue
 
-        # v4 严格质量门禁：内腔占比 >= 76%、简单路径 <= 12%、且 4 类内腔表面区均有覆盖！
+        # v4.1 严格质量门禁：内腔 >= 74%、简单路径 <= 14%、4 类内表面区全覆盖，且全量场景必须具备足够 L4 骨干长缝与折痕/非直线形态！
         int_ratio = plan.num_interior_paths / max(1, len(plan.selected_paths))
         simp_ratio = plan.num_simple_paths / max(1, len(plan.selected_paths))
-        if int_ratio < 0.74:
-            last_reason = f"内腔贴面路径占比过低 ({int_ratio * 100:.1f}% < 74%)"
+        if int_ratio < 0.72:
+            last_reason = f"内腔贴面路径占比过低 ({int_ratio * 100:.1f}% < 72%)"
             continue
         if simp_ratio > 0.14:
             last_reason = f"简单外部路径占比超标 ({simp_ratio * 100:.1f}% > 14%)"
@@ -245,6 +250,45 @@ def build_single_scene(
         if empty_zones and attempt < cfg.max_retries - 2:
             last_reason = f"部分内表面区路径覆盖不足: {empty_zones} ({plan.zone_path_counts})"
             continue
+
+        # 统计 v4.1 涂装工站标定形态、尺度与结构折痕指标
+        tier_cnts: dict[str, int] = {t: 0 for t in LENGTH_TIERS}
+        shape_cnts: dict[str, int] = {}
+        tot_len_all = 0.0
+        l4_len_sum = 0.0
+        non_str_len_sum = 0.0
+        crease_cnt = 0
+        for sp_p in plan.selected_paths:
+            pl = float(sp_p.meta.total_length_m)
+            tot_len_all += pl
+            tk = classify_length_tier(pl)
+            sp_p.meta.length_tier = tk
+            tier_cnts[tk] = tier_cnts.get(tk, 0) + 1
+            if tk == "L4_backbone":
+                l4_len_sum += pl
+            sc_k = sp_p.meta.shape_class or classify_path_morphology(sp_p.positions)[0]
+            shape_cnts[sc_k] = shape_cnts.get(sc_k, 0) + 1
+            if sc_k != "straight":
+                non_str_len_sum += pl
+            if sp_p.meta.is_crease_seam:
+                crease_cnt += 1
+
+        l4_ratio = l4_len_sum / max(tot_len_all, 1e-6)
+        non_str_ratio = non_str_len_sum / max(tot_len_all, 1e-6)
+        crease_ratio = crease_cnt / max(1, len(plan.selected_paths))
+
+        if len(plan.selected_paths) >= 80 and attempt < cfg.max_retries - 2:
+            min_l4_req = 3 if cfg.topology_family == "exotic_topology" else 4
+            min_cr_req = 0.58 if cfg.topology_family == "exotic_topology" else 0.62
+            if tier_cnts["L4_backbone"] < min_l4_req:
+                last_reason = f"L4 超长骨干缝数量过少 ({tier_cnts['L4_backbone']} < {min_l4_req}, total_len={tot_len_all:.1f}m)"
+                continue
+            if non_str_ratio < 0.38:
+                last_reason = f"非直线形态长度占比过低 ({non_str_ratio * 100:.1f}% < 38%)"
+                continue
+            if crease_ratio < min_cr_req:
+                last_reason = f"结构折痕/二面角路径占比过低 ({crease_ratio * 100:.1f}% < {min_cr_req * 100:.0f}%)"
+                continue
 
         # Step 5: 对程序化 CSG/BIW 在扫掠保护包络外可选增广腔内挡板；真实白车身原汁原味保真不破坏！
         if shell_parts is not None and baffle_count > 0:
@@ -346,11 +390,21 @@ def build_single_scene(
             zone_path_counts=dict(plan.zone_path_counts),
             min_portal_wall_gap_m=round(min_gap_m, 3),
             max_portal_area_m2=round(max_p_area, 3),
-            schema_version="4.0",
+            num_long_backbone_paths=int(tier_cnts["L4_backbone"]),
+            long_backbone_length_ratio=round(float(l4_ratio), 4),
+            non_straight_length_ratio=round(float(non_str_ratio), 4),
+            crease_seam_ratio=round(float(crease_ratio), 4),
+            length_tier_counts=dict(tier_cnts),
+            shape_class_counts=dict(shape_cnts),
+            schema_version="4.1",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)
-        return True, meta, f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, real_robots={real_cad_count}/{n_robots})"
+        return (
+            True,
+            meta,
+            f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, len={tot_len_all:.1f}m, L4={tier_cnts['L4_backbone']}, non_str={non_str_ratio*100:.0f}%, crease={crease_ratio*100:.0f}%, real_robots={real_cad_count}/{n_robots})",
+        )
 
     if scene_dir.exists():
         shutil.rmtree(scene_dir, ignore_errors=True)

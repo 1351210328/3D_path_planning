@@ -550,42 +550,49 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
 
 
 def _build_target_paths(payload: dict) -> None:
-    """将全部 100~220 条 6-DoF 目标加工路径按六大语义表面区合并为 6 个高效发光曲线对象（极大提速 Blender 构建！）。"""
+    """将全部 6-DoF 目标加工路径按六大语义表面区 + 骨干长缝（L4 >= 1.0m 加粗高亮）合并为高效发光曲线对象！"""
     paths_coll = bpy.data.collections.new("Target_Paths")
     bpy.context.scene.collection.children.link(paths_coll)
 
     mats: Dict[str, bpy.types.Material] = {}
-    curves_by_zone: Dict[str, bpy.types.Curve] = {}
+    curves_by_key: Dict[Tuple[str, bool], bpy.types.Curve] = {}
     for zname, rgba in ZONE_COLORS_RGBA.items():
         mats[zname] = _make_pbr_material(
             f"Mat_Zone_{zname}", rgba, metallic=0.05, roughness=0.18, emission_strength=4.2
         )
-        cd = bpy.data.curves.new(name=f"Paths_{zname}", type="CURVE")
-        cd.dimensions = "3D"
-        cd.bevel_depth = 0.0102  # 10.2mm 醒目激光管径：深蓝工业展厅下 100~160 条六分区路径清晰锐利！
-        cd.bevel_resolution = 3
-        curves_by_zone[zname] = cd
+        mats[f"{zname}_L4"] = _make_pbr_material(
+            f"Mat_Zone_{zname}_L4", rgba, metallic=0.05, roughness=0.12, emission_strength=6.0
+        )
+        for is_l4, rad in ((False, 0.0082), (True, 0.0138)):
+            tag = "L4Backbone" if is_l4 else "Standard"
+            cd = bpy.data.curves.new(name=f"Paths_{zname}_{tag}", type="CURVE")
+            cd.dimensions = "3D"
+            cd.bevel_depth = rad  # L4 >= 1.0m 超长骨干接缝 13.8mm 醒目加粗，中短缝 8.2mm 锐利清透！
+            cd.bevel_resolution = 3
+            curves_by_key[(zname, is_l4)] = cd
 
     paths_meta = json.loads(str(payload["paths_meta_json"].item()))
     for pmeta in paths_meta:
         pid = int(pmeta["path_id"])
         zname = str(pmeta.get("surface_zone", "interior_side_wall"))
-        if zname not in curves_by_zone:
+        if zname not in ZONE_COLORS_RGBA:
             zname = "interior_side_wall"
+        is_l4 = (str(pmeta.get("length_tier", "")) == "L4_backbone") or (float(pmeta.get("total_length_m", 0.0)) >= 0.98)
         pts = payload[f"path_{pid}_pos"]
         if len(pts) < 2:
             continue
-        spline = curves_by_zone[zname].splines.new("POLY")
+        spline = curves_by_key[(zname, is_l4)].splines.new("POLY")
         spline.points.add(len(pts) - 1)
         for k, pt in enumerate(pts):
             spline.points[k].co = (float(pt[0]), float(pt[1]), float(pt[2]), 1.0)
 
-    for zname, cd in curves_by_zone.items():
+    for (zname, is_l4), cd in curves_by_key.items():
         if len(cd.splines) == 0:
             continue
-        obj = bpy.data.objects.new(f"ZonePaths_{zname}", cd)
+        suffix = "_L4" if is_l4 else ""
+        obj = bpy.data.objects.new(f"ZonePaths_{zname}{suffix}", cd)
         paths_coll.objects.link(obj)
-        obj.data.materials.append(mats[zname])
+        obj.data.materials.append(mats[f"{zname}{suffix}"])
 
 
 def _create_camera(name: str, cam_pos: Tuple[float, float, float], target: Tuple[float, float, float], lens: float = 36.0) -> bpy.types.Object:
