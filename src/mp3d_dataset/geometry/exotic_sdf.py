@@ -35,52 +35,83 @@ coacd.set_log_level("error")
 def _sample_discrete_tight_portals(
     guide: GuideWorkspace,
     rng: np.random.Generator,
-    min_wall_gap_m: float = 0.30,
-) -> List[PortalSpec]:
+    min_wall_gap_m: float | None = None,
+    target_num_portals: int | None = None,
+) -> Tuple[List[PortalSpec], float]:
     """
-    在奇异巨型封闭外壳上布置 4~6 条严格离散、口径紧致（0.45~0.54m）的穿洞隧道。
+    v4 弹性多孔位布局采样器（Flexible Portal Count 2~8 & Flexible Wall Spacing 0.10~0.38m）：
 
-    保证左右两侧均有对向洞口（支持对侧跨腔穿插！），且任意两洞孔缘净壁距 >= min_wall_gap_m。
+    严格保持单孔面积/口径上限不变（直径 0.44~0.59m，单孔面积 <= 0.28 m^2，绝不合并成大豁口！），
+    同时完全放开孔洞数量（2, 3, 4, 5, 6, 7, 8 灵活取值）与相邻孔洞实心壁净距（10cm / 15cm / 20cm / 28cm / 36cm 弹性取值）！
     """
     hx, hy, hz = guide.half_extents
     cz = guide.center_z
-    # 覆盖全部真实内腔壁面（厚装甲扣除后内壁位于 ±(h - 0.12m) 附近），确保内壁曲面爬行采样充足
     inner_min = [float(-hx + 0.08), float(-hy + 0.08), float(cz - hz + 0.08)]
     inner_max = [float(hx - 0.08), float(hy - 0.08), float(cz + hz - 0.08)]
 
-    # 按组布设：左右对向侧洞（高度居中齐平 cz ± 3cm，使 Z=cz 切面精准平分全部侧洞！）+ 可选前/后/顶 1~2 个紧致辅助洞
-    x_side_f = hx * float(rng.uniform(0.38, 0.48))
-    x_side_r = -hx * float(rng.uniform(0.38, 0.48))
-    base_candidates = [
-        ("exotic_left_front", [x_side_f, -hy * 0.94, cz + float(rng.uniform(-0.03, 0.03))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ("exotic_left_rear", [x_side_r, -hy * 0.94, cz + float(rng.uniform(-0.03, 0.03))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ("exotic_right_front", [x_side_f, hy * 0.94, cz + float(rng.uniform(-0.03, 0.03))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ("exotic_right_rear", [x_side_r, hy * 0.94, cz + float(rng.uniform(-0.03, 0.03))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+    if min_wall_gap_m is None:
+        # 弹性净壁距：灵活覆盖 10cm / 14cm / 18cm / 22cm / 28cm / 35cm，不再强制锁死在 30cm+！
+        min_wall_gap_m = float(rng.choice([0.10, 0.14, 0.18, 0.22, 0.28, 0.35]))
+    if target_num_portals is None:
+        # 弹性孔数：2~8 灵活取值（兼顾极少口深窟与密集多孔阵列）
+        target_num_portals = int(rng.choice([2, 3, 4, 5, 6, 7, 8], p=[0.06, 0.14, 0.22, 0.22, 0.16, 0.10, 0.10]))
+
+    diam_base = float(rng.uniform(0.55, 0.60))
+    # 沿左右侧面按弹性间距（单孔直径 + min_wall_gap_m）生成最多每侧 3 个紧致孔洞，外加前后/顶部候选孔
+    side_step = diam_base + min_wall_gap_m + float(rng.uniform(0.01, 0.05))
+    max_per_side = max(1, min(3, int(np.floor((2.0 * hx * 0.80 - diam_base) / max(0.35, side_step))) + 1))
+
+    side_xs: List[float] = []
+    if max_per_side == 1:
+        side_xs = [float(rng.uniform(-0.20, 0.20) * hx)]
+    elif max_per_side == 2:
+        half_span = min(hx * 0.62, max(0.5 * side_step, float(rng.uniform(0.50, 0.68)) * side_step))
+        side_xs = [-half_span, half_span]
+    else:
+        span_step = min(hx * 0.56, side_step)
+        side_xs = [-span_step, 0.0, span_step]
+
+    # 确保至少左右各有一个对向基础孔（便于跨腔加工），其余从全向池按目标孔数弹性挑选
+    pair_x = side_xs[0]
+    must_have = [
+        ("exotic_left_0", [pair_x, -hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ("exotic_right_0", [side_xs[-1], hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
     ]
-    extra_candidates = [
-        ("exotic_front_portal", [hx * 0.94, float(rng.uniform(-0.14, 0.14)), cz + float(rng.uniform(-0.04, 0.06))], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-        ("exotic_rear_portal", [-hx * 0.94, float(rng.uniform(-0.14, 0.14)), cz + float(rng.uniform(-0.04, 0.06))], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-    ]
-    if rng.random() < 0.35:
-        extra_candidates.append(
-            ("exotic_top_portal", [float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.10, 0.10)), cz + hz * 0.94], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
-        )
-    rng.shuffle(extra_candidates)
-    n_extra = int(rng.integers(1, min(3, len(extra_candidates) + 1)))  # 总计 5~6 个严格离散窄孔洞
-    chosen_raw = base_candidates + extra_candidates[:n_extra]
+    extra_pool = []
+    for idx_x, x_val in enumerate(side_xs):
+        if idx_x != 0:
+            extra_pool.append(
+                (f"exotic_left_{idx_x}", [x_val, -hy * 0.94, cz + float(rng.uniform(-0.05, 0.05))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            )
+        if idx_x != len(side_xs) - 1:
+            extra_pool.append(
+                (f"exotic_right_{idx_x}", [x_val, hy * 0.94, cz + float(rng.uniform(-0.05, 0.05))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            )
+    extra_pool.extend(
+        [
+            ("exotic_front_portal", [hx * 0.94, float(rng.uniform(-0.12, 0.12)), cz + float(rng.uniform(-0.04, 0.05))], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ("exotic_rear_portal", [-hx * 0.94, float(rng.uniform(-0.12, 0.12)), cz + float(rng.uniform(-0.04, 0.05))], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ("exotic_top_portal", [float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.10, 0.10)), cz + hz * 0.94], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ]
+    )
+    rng.shuffle(extra_pool)
+    chosen_raw = must_have + extra_pool
 
     portals: List[PortalSpec] = []
     for name, center, n, tu, tv in chosen_raw:
-        diam = float(rng.uniform(0.56, 0.595))  # 紧致圆孔隧道直径（严格 <= 0.60m 红线，配合清晰锐利倒角不内缩净径）
+        if len(portals) >= target_num_portals:
+            break
+        diam = float(np.clip(diam_base + rng.uniform(-0.02, 0.02), 0.54, 0.61))
         r_new = 0.5 * diam
         c_new = np.asarray(center, dtype=np.float64)
 
-        # 严格校验任意两洞孔缘之间实心壁净距 >= min_wall_gap_m (0.30m)
+        # 弹性最小净壁距校验（>= max(0.085, min_wall_gap_m * 0.92)，保证相邻两孔保留完整实心壁柱不融合！）
         too_close = False
+        eff_gap = max(0.085, min_wall_gap_m * 0.92)
         for prev in portals:
             c_prev = np.asarray(prev.center, dtype=np.float64)
             r_prev = 0.5 * prev.width
-            if float(np.linalg.norm(c_new - c_prev)) < (r_new + r_prev + min_wall_gap_m):
+            if float(np.linalg.norm(c_new - c_prev)) < (r_new + r_prev + eff_gap):
                 too_close = True
                 break
         if too_close:
@@ -98,13 +129,13 @@ def _sample_discrete_tight_portals(
                 tangent_v=[float(v) for v in tv],
                 width=diam,
                 height=diam,
-                wall_thickness=0.24,
+                wall_thickness=0.20,
                 cavity_depth=depth,
                 cavity_bbox_min=inner_min,
                 cavity_bbox_max=inner_max,
             )
         )
-    return portals
+    return portals, float(min_wall_gap_m)
 
 
 def _build_exotic_corner_zones(guide: GuideWorkspace) -> List[InteriorCornerZone]:
@@ -179,15 +210,15 @@ def verify_no_huge_openings(
     xs: np.ndarray,
     ys: np.ndarray,
     zs: np.ndarray,
-    max_allowed_opening_m: float = 0.64,
-    max_open_area_ratio: float = 0.18,
+    max_allowed_opening_m: float = 0.66,
+    max_open_area_ratio: float = 0.26,
+    min_openings: int = 2,
 ) -> Tuple[bool, float, float, int]:
     """
-    3D 体素外装甲芯层开口审计门禁：
-    严格在实心外装甲壁厚芯层（d_outer_skin ∈ [-0.72*wall_t, -0.28*wall_t]）内扫描全部三维连通空气通道，
-    仅检测真正穿透外壳的贯通孔洞（不含外部空气与外表浅盲坑），严防任何大豁口或相邻孔洞融合。
-
-    返回：(passed, max_opening_m, open_area_ratio, num_openings)
+    3D 体素外装甲芯层开口审计门禁（v4 弹性孔数/间距兼容版）：
+    严格在实心外装甲壁厚芯层内扫描全部三维连通空气通道，
+    保持单口最大跨度 <= 0.66m（杜绝不规则大开口或相邻两孔合并穿透！），
+    同时允许孔洞总数在 2~8+ 之间灵活取值。
     """
     Z_grid = zs[None, None, :]
     lo_band = -wall_t * 0.72
@@ -200,7 +231,7 @@ def verify_no_huge_openings(
     air_in_band = shell_band & (phi_final > 0.0)
     open_ratio = float(np.sum(air_in_band)) / float(total_band)
     labeled, n_comp = cc_label(air_in_band)
-    if n_comp < 3:
+    if n_comp < min_openings:
         return False, 0.0, open_ratio, int(n_comp)
 
     max_span = 0.0
@@ -213,12 +244,15 @@ def verify_no_huge_openings(
         span_x = float(xs[ix.max()] - xs[ix.min()])
         span_y = float(ys[iy.max()] - ys[iy.min()])
         span_z = float(zs[iz.max()] - zs[iz.min()])
-        # 孔洞实际外口跨度按三个坐标轴最大跨度度量（对斜向圆孔也严格保守）
         comp_span = max(span_x, span_y, span_z)
         if comp_span > max_span:
             max_span = comp_span
 
-    passed = (max_span <= max_allowed_opening_m) and (open_ratio <= max_open_area_ratio) and (valid_openings >= 3)
+    passed = (
+        (max_span <= max_allowed_opening_m)
+        and (open_ratio <= max_open_area_ratio)
+        and (valid_openings >= min_openings)
+    )
     return passed, float(max_span), float(open_ratio), int(valid_openings)
 
 
@@ -301,7 +335,7 @@ def generate_exotic_shell(
     X, Y, Z = np.meshgrid(xs, ys, zs, indexing="ij")
 
     subtype = guide.topology_subtype
-    portals = _sample_discrete_tight_portals(guide, rng, min_wall_gap_m=0.30)
+    portals, _ = _sample_discrete_tight_portals(guide, rng)
     corner_zones = _build_exotic_corner_zones(guide)
 
     # 基础厚实超椭球外壳（指数 4 呈现雄伟饱满的大件体量）
@@ -310,7 +344,7 @@ def generate_exotic_shell(
     enz = (Z - cz) / max(hz, 0.3)
     p4 = (np.abs(enx) ** 4 + np.abs(eny) ** 4 + np.abs(enz) ** 4) ** 0.25
     d_outer_base = (p4 - 1.0) * ((hx + hy + hz) / 3.0)
-    wall_t = float(rng.uniform(0.112, 0.135))
+    wall_t = float(rng.uniform(0.095, 0.118))
 
     if subtype == "gyroid_monolith":
         # 1. 外层 100% 封闭波纹起伏厚装甲壳（绝不切穿外壳！）
@@ -332,8 +366,8 @@ def generate_exotic_shell(
         d_tpms_ribs = (np.abs(tpms) - 0.30) / (k_g * 1.15)
         # 外凸 Gyroid 浮雕筋骨（凸出外壳 0.13m，绝不切穿装甲芯层）
         d_outer_gyroid = np.maximum(np.maximum(d_tpms_ribs, d_skin - 0.13), -(d_skin + wall_t * 0.45))
-        # 内壁浅层低频 Gyroid 折角肋（仅贴近内壁外缘 8~10cm，保留宽阔中央跨腔空间）
-        d_core_clear = np.sqrt((X / (hx * 0.82)) ** 2 + (Y / (hy * 0.79)) ** 2 + ((Z - cz) / (hz * 0.77)) ** 2) - 1.0
+        # 内壁浅层低频 Gyroid 折角肋（贴近内壁外缘 6~8cm，保留宽阔中央跨腔空间与穿洞净空）
+        d_core_clear = np.sqrt((X / (hx * 0.86)) ** 2 + (Y / (hy * 0.84)) ** 2 + ((Z - cz) / (hz * 0.82)) ** 2) - 1.0
         d_inner_gyroid = np.maximum(np.maximum(d_tpms_ribs, d_skin + wall_t - 0.03), -d_core_clear * 0.35)
         phi_sealed = smooth_min(smooth_min(phi_armor, d_outer_gyroid, k=0.05), d_inner_gyroid, k=0.04)
 
@@ -437,9 +471,10 @@ def generate_exotic_shell(
     if float(np.min(phi_final)) >= -1e-4:
         return trimesh.Trimesh(), [], [], [], (9.9, 1.0)
 
-    # 硬门禁：3D 体素外装甲芯层大开口审计（严防任何 >0.64m 大裂口或 >18% 表面开口率！）
+    # 硬门禁：3D 体素外装甲芯层大开口审计（单口 <= 0.66m 严禁大豁口，同时兼容 2~8 个弹性孔数！）
     ok_open, max_open_m, open_ratio, _ = verify_no_huge_openings(
-        phi_final, d_skin, wall_t, xs, ys, zs, max_allowed_opening_m=0.64, max_open_area_ratio=0.18
+        phi_final, d_skin, wall_t, xs, ys, zs,
+        max_allowed_opening_m=0.66, max_open_area_ratio=0.26, min_openings=min(2, len(portals))
     )
     if not ok_open:
         return trimesh.Trimesh(), [], [], [], (max_open_m, open_ratio)

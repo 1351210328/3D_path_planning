@@ -1,10 +1,14 @@
 """
-v2 巨型封闭多腔工件核心尺度与子类型采样器（v2 Full-Scale Guide Workspace）。
+v4 全尺寸复杂工件核心尺度与子类型采样器（MP3D-Synth v4 Full-Scale & Real-BIW Guide Workspace）。
 
-v2 核心尺度规范（全高难统一标准，无 Easy/Medium/Hard 分档）：
-- 类汽车白模（automotive_biw）：总长 3.0~3.8m、宽 1.48~1.84m、高 1.28~1.58m；
-- 封闭多孔工业大件（industrial_csg）：总长 2.7~3.5m、宽 1.45~1.92m、高 1.32~1.76m；
-- 巨型奇异多孔体（exotic_topology）：总长 2.5~3.3m、宽 1.55~2.00m、高 1.35~1.80m。
+v4 尺度与构型升级（严格对标本地 涂装工站 4.49x2.00x1.47m 实测比例 + 用户弹性多孔要求）：
+- 汽车白车身（automotive_biw）：
+  - 真实白车身库（real_biw_*）：直接加载服务器端真实白车身 CAD/FE 资产
+    （nio_hercules_suv / drivaer_fastback_coupe / ccsa_yaris_hatchback / ccsa_camry_sedan）；
+  - 程序化全尺寸白车身：sports_coupe_biw（低矮跑车）、sedan_biw、suv_biw、van_frame，
+    总长 3.8~4.6m、宽 1.76~2.00m、高 1.22~1.56m，置于 0.46~0.56m 涂装滑撬工装上；
+- 弹性多孔工业大件（industrial_csg）：总长 3.0~4.2m、宽 1.56~1.92m、高 1.26~1.56m，孔数 2~10 弹性取值、壁距 0.10~0.38m 弹性取值；
+- 弹性密封奇异体（exotic_topology）：总长 2.9~3.9m、宽 1.50~1.84m、高 1.24~1.52m，孔数 2~8 弹性取值、壁距 0.10~0.36m 弹性取值且严禁大豁口。
 """
 
 from __future__ import annotations
@@ -15,8 +19,22 @@ from typing import Tuple
 import numpy as np
 
 
+REAL_BIW_SUBTYPES = [
+    "real_nio_hercules_suv",
+    "real_drivaer_fastback_coupe",
+    "real_ccsa_yaris_hatchback",
+    "real_ccsa_camry_sedan",
+]
+
+PROCEDURAL_AUTO_SUBTYPES = [
+    "sports_coupe_biw",
+    "sedan_biw",
+    "suv_biw",
+    "van_frame",
+]
+
 FAMILY_SUBTYPES = {
-    "automotive_biw": ["sedan_biw", "suv_biw", "hatchback_biw", "van_frame"],
+    "automotive_biw": REAL_BIW_SUBTYPES + PROCEDURAL_AUTO_SUBTYPES,
     "industrial_csg": [
         "fuselage_bulkhead",
         "multi_chamber_vault",
@@ -34,7 +52,7 @@ FAMILY_SUBTYPES = {
 
 @dataclass
 class GuideWorkspace:
-    """巨型 3D 复杂工件的全局包络与拓扑子类型描述。"""
+    """全尺寸 3D 复杂工件的全局包络与拓扑子类型描述。"""
 
     topology_family: str
     topology_subtype: str
@@ -58,28 +76,40 @@ def sample_guide_workspace(
     rng: np.random.Generator,
     forced_subtype: str | None = None,
 ) -> GuideWorkspace:
-    """按拓扑谱系采样 v2 全高难巨型 3D 工件尺寸（相对机械臂占压倒性视觉与空间主体）。"""
-    _ = difficulty  # v2 统一全高难标准
+    """按拓扑谱系采样 v4 全尺寸 3D 工件尺寸（严格与 涂装工站 及真实工业 6R 机器人比例协调）。"""
+    _ = difficulty
     if topology_family == "automotive_biw":
         subtype = forced_subtype or str(rng.choice(FAMILY_SUBTYPES["automotive_biw"]))
-        hx = float(rng.uniform(1.50, 1.85))  # 车长 3.0~3.7m
-        hy = float(rng.uniform(0.74, 0.90))  # 车宽 1.48~1.80m
-        hz = float(rng.uniform(0.62, 0.74))  # 车高 1.24~1.48m
-        # 仿真实汽车涂装/焊装滑撬工装高度（车底离地 0.50~0.62m，使车窗与落地机械臂肘部齐平、长前臂平直跨窗！）
-        center_z = float(hz + rng.uniform(0.50, 0.62))
+        if subtype == "sports_coupe_biw":
+            hx = float(rng.uniform(1.95, 2.25))  # 跑车长 3.9~4.5m
+            hy = float(rng.uniform(0.88, 0.96))  # 跑车宽 1.76~1.92m
+            hz = float(rng.uniform(0.58, 0.65))  # 低矮跑车高 1.16~1.30m
+        elif subtype == "van_frame":
+            hx = float(rng.uniform(2.05, 2.32))
+            hy = float(rng.uniform(0.92, 1.00))
+            hz = float(rng.uniform(0.72, 0.80))
+        elif subtype == "suv_biw":
+            hx = float(rng.uniform(2.00, 2.30))  # 对标 涂装工站 4.49x2.00x1.47m
+            hy = float(rng.uniform(0.92, 1.00))
+            hz = float(rng.uniform(0.68, 0.76))
+        else:
+            hx = float(rng.uniform(1.90, 2.25))  # 轿车/真实白车身默认标称包络（真实资产加载后会覆写为实测值）
+            hy = float(rng.uniform(0.86, 0.98))
+            hz = float(rng.uniform(0.64, 0.74))
+        # 对标 涂装工站 滑撬高度：车底离地 0.46~0.56m
+        center_z = float(hz + rng.uniform(0.46, 0.56))
     elif topology_family == "industrial_csg":
         subtype = forced_subtype or str(rng.choice(FAMILY_SUBTYPES["industrial_csg"]))
-        hx = float(rng.uniform(1.35, 1.72))  # 长 2.7~3.44m
-        hy = float(rng.uniform(0.72, 0.88))  # 宽 1.44~1.76m
-        hz = float(rng.uniform(0.58, 0.68))  # 高 1.16~1.36m
-        # 工装支撑高度使侧向孔洞中心稳定在 z≈1.12~1.24m（与落地臂肘部高度精准平齐！）
-        center_z = float(hz + rng.uniform(0.50, 0.58))
+        hx = float(rng.uniform(1.52, 2.05))  # 长 3.04~4.10m
+        hy = float(rng.uniform(0.78, 0.95))  # 宽 1.56~1.90m
+        hz = float(rng.uniform(0.62, 0.76))  # 高 1.24~1.52m
+        center_z = float(hz + rng.uniform(0.46, 0.56))
     else:
         subtype = forced_subtype or str(rng.choice(FAMILY_SUBTYPES["exotic_topology"]))
-        hx = float(rng.uniform(1.38, 1.62))  # 长 2.76~3.24m（宏大雕塑体量，与 3.4m 汽车白模同级！）
-        hy = float(rng.uniform(0.68, 0.78))  # 基础半宽（叠加上外凸环面结/融球后视觉总宽 1.60~1.85m，匹配对侧跨腔臂展！）
-        hz = float(rng.uniform(0.56, 0.66))  # 基础半高（叠加外凸筋骨后视觉总高 1.35~1.55m）
-        center_z = float(hz + rng.uniform(0.54, 0.62))  # 侧洞中心稳定在 z≈1.14~1.24m，与落地臂肘高精准齐平！
+        hx = float(rng.uniform(1.48, 1.92))  # 长 2.96~3.84m
+        hy = float(rng.uniform(0.74, 0.90))  # 宽 1.48~1.80m
+        hz = float(rng.uniform(0.60, 0.74))  # 高 1.20~1.48m
+        center_z = float(hz + rng.uniform(0.48, 0.58))
 
     return GuideWorkspace(
         topology_family=topology_family,

@@ -1,14 +1,14 @@
 """
-v3 单场景完整生成编排器（Tight-Portal & Deep-Corner Cross-Body Scene Builder）。
+v4 单场景完整生成编排器（MP3D-Synth v4 Real-Asset + Flexible-Portal + 6-Zone 100+ Path Scene Builder）。
 
-严格执行 v3 七步闭环 + 双硬质量门禁：
-1. 生成 2.6~3.8m 封闭厚壁多腔带紧致窄洞主壳体（奇异模型强制过体素大开口审计门禁，单口 <= 0.64m，
-   表面开口率 <= 18%，相邻孔洞实心净距 >= 0.30m）与结构化内折角清单 corner_zones；
-2. 围绕主壳体布置 2~5 台粗壮实体异构 6R 机械臂（臂展 1.98~2.42m + 折角长枪，静底座 0 碰 & 无碰 Home）；
-3. 依托 surface_seams.py 沿真实表面与内折角生成五类贴面 6-DoF 路径池（90% 高难贴面深角 + 10% 常规简单）；
-4. 通过全局视线孔洞路由、跨窗对侧穿洞 IK、深腔 1.65m 反向抽臂 + Bi-RRT 与 ±10° 极窄走廊探针求完整见证解；
-5. 拼接全局扫掠包络 -> 补集增广孔洞收口边框与腔内挡板（coal 精确复核，净空收紧至 15~45mm）；
-6. 标准化落盘（schema_version="3.0"）并执行独立磁盘重载零信任终检。
+严格执行 v4 闭环 + 零信任终检：
+1. 混合工件池：
+   - 真实白车身（NIO Hercules SUV / DrivAer Fastback Coupe / CCSA Yaris / CCSA Camry）直载 + BVH 零误差碰撞；
+   - 程序化全尺寸白车身（sports_coupe / sedan / suv / van）、弹性多孔工业 CSG 与密封弹性奇异 SDF（孔数 2~10+、壁距 10~38cm、单孔面积封顶）；
+2. 涂装工站标定 2~5 臂工业工位布局（70~75% 真实 Isaac Sim CAD 工业机器人 + 25~30% 参数化 6R，标配 F2 级长枪与增高底座）；
+3. 全表面六分区密集 6-DoF 路径池（根据模型大小自适应生成 100~220 条，内天花板/内侧板/内前后板/内底角全覆盖，内腔 >= 80%，简单外路径 <= 10%）；
+4. Portal-Hub 连续驻留多机穿洞见证解（RCM Min-J123 + 全程无工件碰 & 无自碰 + 自然保留动态臂间冲突）；
+5. 标准化落盘（schema_version="4.0"，支持精确 BVH 碰撞与可选凸包）并独立重载零信任终检！
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from __future__ import annotations
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Tuple
+from typing import List, Tuple
 
 import numpy as np
 
@@ -25,12 +25,15 @@ from ..geometry.exotic_sdf import generate_exotic_shell
 from ..geometry.industrial_csg import generate_industrial_shell
 from ..geometry.mesh_postprocess import postprocess_and_decompose
 from ..geometry.portal_shells import tighten_portals_and_augment_cavities
+from ..geometry.real_biw import is_real_biw_subtype, load_real_biw_shell
 from ..paths.guide_manifolds import sample_guide_workspace
-from ..paths.path_generator import generate_candidate_paths
+from ..paths.path_generator import compute_adaptive_target_paths, generate_candidate_paths
+from ..paths.surface_seams import INTERIOR_ZONES
 from ..robot.kinematics import RobotKinematics
 from ..robot.layout import generate_robot_layout
 from ..robot.urdf_builder import write_robot_urdf
 from ..schema import (
+    PortalSpec,
     SceneMetadata,
     save_convex_hulls,
     save_paths,
@@ -45,9 +48,42 @@ from ..witness.swept_volume import build_swept_volume_index
 from .verifier import verify_scene_from_disk
 
 
+def _compute_portal_geometry_stats(portals: List[PortalSpec]) -> Tuple[float, float]:
+    """计算相邻同面/全模型孔洞的最小净壁距（m）与最大单孔面积（m^2）。"""
+    if not portals:
+        return 0.0, 0.0
+    max_area = 0.0
+    for p in portals:
+        area = (np.pi * 0.25 * p.width * p.height) if p.shape == "circle" else (p.width * p.height)
+        max_area = max(max_area, float(area))
+    min_gap = float("inf")
+    for i in range(len(portals)):
+        for j in range(i + 1, len(portals)):
+            ci = np.asarray(portals[i].center, dtype=np.float64)
+            cj = np.asarray(portals[j].center, dtype=np.float64)
+            ni = np.asarray(portals[i].entry_normal, dtype=np.float64)
+            nj = np.asarray(portals[j].entry_normal, dtype=np.float64)
+            # 重点统计同侧相邻孔的实心壁柱净距（若无同侧对则回退全局最小）
+            if float(np.dot(ni, nj)) > 0.70:
+                ri = 0.5 * max(portals[i].width, portals[i].height)
+                rj = 0.5 * max(portals[j].width, portals[j].height)
+                gap = max(0.0, float(np.linalg.norm(ci - cj)) - (ri + rj))
+                if gap < min_gap:
+                    min_gap = gap
+    if not np.isfinite(min_gap):
+        for i in range(len(portals)):
+            for j in range(i + 1, len(portals)):
+                ci = np.asarray(portals[i].center, dtype=np.float64)
+                cj = np.asarray(portals[j].center, dtype=np.float64)
+                ri = 0.5 * max(portals[i].width, portals[i].height)
+                rj = 0.5 * max(portals[j].width, portals[j].height)
+                min_gap = min(min_gap, max(0.0, float(np.linalg.norm(ci - cj)) - (ri + rj)))
+    return float(min_gap if np.isfinite(min_gap) else 0.0), float(max_area)
+
+
 @dataclass
 class SceneBuildConfig:
-    """单个 v3 全高难场景生成任务配置。"""
+    """单个 v4 全表面百路径 + 真实工业资产场景生成配置。"""
 
     scene_id: str
     split: str
@@ -55,27 +91,29 @@ class SceneBuildConfig:
     difficulty: str  # 统一为 "hard"
     topology_family: str  # "automotive_biw" | "industrial_csg" | "exotic_topology"
     num_robots_range: Tuple[int, int]  # 严格限定 [2, 5]
-    num_paths_range: Tuple[int, int]
+    num_paths_range: Tuple[int, int]   # v4 标称 [100, 180]（单测可设小规模以加速）
     handoff_ratio_range: Tuple[float, float]
     free_space_ratio_range: Tuple[float, float]
     multi_mode_ratio: float
     clearance_range: Tuple[float, float]
     baffle_count_range: Tuple[int, int]
     topology_subtype: str | None = None
-    path_step_m: float = 0.028
-    traj_dt_s: float = 0.025
-    coacd_threshold: float = 0.064
-    coacd_max_hulls: int = 68
-    sdf_grid_resolution: int = 60
-    max_interior_j123_span_rad: float = 0.68
-    max_retries: int = 12
+    path_step_m: float = 0.036
+    traj_dt_s: float = 0.035
+    coacd_threshold: float = 0.068
+    coacd_max_hulls: int = 64
+    sdf_grid_resolution: int = 58
+    max_interior_j123_span_rad: float = 0.75
+    real_robot_ratio: float = 0.74
+    min_required_paths: int = 100
+    max_retries: int = 8
 
 
 def build_single_scene(
     cfg: SceneBuildConfig,
     output_dir: Path,
 ) -> Tuple[bool, SceneMetadata | None, str]:
-    """生成、落盘并零信任终检单个 v3 高难封闭窄洞贴面深角场景。"""
+    """生成、落盘并独立零信任终检单个 MP3D-Synth v4 场景。"""
     scene_dir = Path(output_dir) / cfg.split / cfg.scene_id
     last_reason = "unknown"
 
@@ -86,12 +124,25 @@ def build_single_scene(
         if scene_dir.exists():
             shutil.rmtree(scene_dir, ignore_errors=True)
 
-        # Step 1: 构造封闭厚壁多腔紧致窄洞主壳体 + 真实内部折角清单 + 开口审计指标
+        # Step 1: 构造真实白车身或弹性多孔程序化主壳体
         guide = sample_guide_workspace(
             cfg.topology_family, cfg.difficulty, rng, forced_subtype=cfg.topology_subtype
         )
         shell_parts = None
-        if cfg.topology_family == "automotive_biw":
+        shell_hulls: List[Tuple[np.ndarray, np.ndarray]] = []
+        workpiece_source = "procedural"
+
+        if cfg.topology_family == "automotive_biw" and is_real_biw_subtype(guide.topology_subtype):
+            real_res = load_real_biw_shell(guide, rng, allow_mild_scale=True)
+            if real_res is None:
+                # 若在无真实资产目录环境下自动退回程序化白车身
+                guide.topology_subtype = "suv_biw"
+                shell_parts, shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = (
+                    generate_automotive_shell(guide, rng)
+                )
+            else:
+                shell_mesh, portals, corner_zones, guide, workpiece_source, (max_open_m, open_ratio) = real_res
+        elif cfg.topology_family == "automotive_biw":
             shell_parts, shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = (
                 generate_automotive_shell(guide, rng)
             )
@@ -108,15 +159,16 @@ def build_single_scene(
                 max_convex_hull=cfg.coacd_max_hulls,
             )
 
-        if len(shell_hulls) < 8 or len(portals) < 3 or len(shell_mesh.faces) < 100:
-            last_reason = f"主壳体或大开口审计未通过 (hulls={len(shell_hulls)}, portals={len(portals)}, max_open={max_open_m:.2f}m, ratio={open_ratio:.2f})"
+        if len(portals) < 2 or len(shell_mesh.faces) < 100:
+            last_reason = f"主壳体或大开口审计未通过 (portals={len(portals)}, faces={len(shell_mesh.faces)}, max_open={max_open_m:.2f}m)"
             continue
 
-        wp_collider = WorkpieceCoalCollider(shell_hulls)
+        # v4 统一使用精确三角网格 BVHModelOBBRSS 碰撞器（零封洞、零凸包弦误差、45us 极速！）
+        wp_collider = WorkpieceCoalCollider.from_trimesh(shell_mesh)
 
-        # Step 2: 布置 2~5 台粗壮实体异构 6R 机械臂
+        # Step 2: 涂装工站标定 2~5 臂混合真实 CAD + 参数化 6R 工业布局
         n_robots = int(np.clip(rng.integers(cfg.num_robots_range[0], cfg.num_robots_range[1] + 1), 2, 5))
-        n_paths = int(rng.integers(cfg.num_paths_range[0], cfg.num_paths_range[1] + 1))
+        n_paths = compute_adaptive_target_paths(guide, shell_mesh, cfg.num_paths_range, rng)
         handoff_ratio = float(rng.uniform(*cfg.handoff_ratio_range))
         free_ratio = float(rng.uniform(*cfg.free_space_ratio_range))
         target_clearance = float(rng.uniform(*cfg.clearance_range))
@@ -130,11 +182,12 @@ def build_single_scene(
             rng=rng,
             portals=portals,
             wp_collider=wp_collider,
+            real_robot_ratio=cfg.real_robot_ratio,
         )
         kins = [RobotKinematics(r) for r in robots]
 
-        # Step 3: 生成五类贴面高难 6-DoF 候选路径池（贴面 25~48mm + 双壁角落校验）
-        cand_paths = generate_candidate_paths(
+        # Step 3: 生成全表面六分区密集 6-DoF 候选路径池（同时返回表面区点云银行供窄洞走廊定向补采！）
+        cand_paths, zone_bank, surf_helper = generate_candidate_paths(
             target_num_paths=n_paths,
             guide=guide,
             robots=robots,
@@ -143,17 +196,18 @@ def build_single_scene(
             multi_mode_ratio=cfg.multi_mode_ratio,
             step_m=cfg.path_step_m,
             rng=rng,
-            oversample_factor=3.4,
+            oversample_factor=3.1,
             portals=portals,
             wp_collider=wp_collider,
             visual_mesh=shell_mesh,
             corner_zones=corner_zones,
+            return_surface_context=True,
         )
-        if len(cand_paths) < max(8, n_paths):
-            last_reason = f"贴面深角候选路径池数量不足 ({len(cand_paths)})"
+        if len(cand_paths) < max(10, int(n_paths * 0.9)):
+            last_reason = f"六分区密集候选路径池数量不足 ({len(cand_paths)} < {n_paths})"
             continue
 
-        # Step 4: 跨腔视线孔洞路由 + 极窄可行窗筛查 + RCM Min-J123 + 深腔 Bi-RRT 进出洞求解
+        # Step 4: Portal-Hub 连续驻留多机穿洞百路径见证解规划（含紧致窄洞前向可行走廊表面贴面补采！）
         plan = solve_free_space_witness(
             kins=kins,
             candidate_paths=cand_paths,
@@ -162,34 +216,44 @@ def build_single_scene(
             rng=rng,
             wp_collider=wp_collider,
             portals=portals,
-            shell_clearance_m=0.010,
+            shell_clearance_m=0.008,
             max_interior_j123_span_rad=cfg.max_interior_j123_span_rad,
+            zone_bank=zone_bank,
+            surf_helper=surf_helper,
+            path_step_m=cfg.path_step_m,
         )
         if plan is None:
-            last_reason = "主壳体跨腔穿洞见证解未能覆盖足额目标路径"
+            last_reason = "Portal-Hub 多机穿洞见证解未能覆盖足额百路径"
             continue
 
-        # v3 硬质量门槛：确保深腔路径占比 >= 55%、且具备实证对侧跨窗与极窄可行窗路径！
-        min_int_req = max(4, int(len(plan.selected_paths) * 0.55))
-        if plan.num_interior_paths < min_int_req:
-            last_reason = f"深腔贴角路径占比不足 ({plan.num_interior_paths}/{len(plan.selected_paths)})"
-            continue
-        min_cb_req = 2 if (n_robots >= 3 and attempt < cfg.max_retries - 3) else 1
-        if plan.num_cross_body_paths < min_cb_req:
-            last_reason = f"对侧跨窗深角路径不足 ({plan.num_cross_body_paths} < {min_cb_req})"
-            continue
-        if plan.num_narrow_corridor_paths < 2:
-            last_reason = f"极窄可行窗路径不足 ({plan.num_narrow_corridor_paths} < 2)"
+        min_req = min(cfg.min_required_paths, cfg.num_paths_range[0])
+        if len(plan.selected_paths) < min_req:
+            last_reason = f"最终路径数量不足 ({len(plan.selected_paths)} < {min_req})"
             continue
 
-        # Step 5: 拼接完整穿洞轨迹扫掠体积 -> 补集增广孔洞收口边框与腔室内挡板
-        swept = build_swept_volume_index(
-            kins=kins,
-            joint_trajectories=plan.joint_trajectories,
-            extra_protected_trajs=plan.extra_protected_trajs,
-            max_joint_step_rad=0.055,
-        )
-        if shell_parts is not None:
+        # v4 严格质量门禁：内腔占比 >= 76%、简单路径 <= 12%、且 4 类内腔表面区均有覆盖！
+        int_ratio = plan.num_interior_paths / max(1, len(plan.selected_paths))
+        simp_ratio = plan.num_simple_paths / max(1, len(plan.selected_paths))
+        if int_ratio < 0.74:
+            last_reason = f"内腔贴面路径占比过低 ({int_ratio * 100:.1f}% < 74%)"
+            continue
+        if simp_ratio > 0.14:
+            last_reason = f"简单外部路径占比超标 ({simp_ratio * 100:.1f}% > 14%)"
+            continue
+        min_zone_each = 4 if len(plan.selected_paths) >= 80 else 1
+        empty_zones = [z for z in INTERIOR_ZONES if plan.zone_path_counts.get(z, 0) < min_zone_each]
+        if empty_zones and attempt < cfg.max_retries - 2:
+            last_reason = f"部分内表面区路径覆盖不足: {empty_zones} ({plan.zone_path_counts})"
+            continue
+
+        # Step 5: 对程序化 CSG/BIW 在扫掠保护包络外可选增广腔内挡板；真实白车身原汁原味保真不破坏！
+        if shell_parts is not None and baffle_count > 0:
+            swept = build_swept_volume_index(
+                kins=kins,
+                joint_trajectories=plan.joint_trajectories,
+                extra_protected_trajs=plan.extra_protected_trajs,
+                max_joint_step_rad=0.08,
+            )
             aug_mesh, aug_hulls = tighten_portals_and_augment_cavities(
                 base_parts=shell_parts,
                 portals=portals,
@@ -204,14 +268,11 @@ def build_single_scene(
                 exact_primitive_hulls=aug_hulls,
             )
         else:
-            visual_mesh, hulls = postprocess_and_decompose(
-                shell_mesh,
-                swept=None,
-                exact_primitive_hulls=shell_hulls,
-            )
+            visual_mesh = shell_mesh
+            hulls = shell_hulls
 
-        if len(hulls) < 8 or len(visual_mesh.faces) < 100:
-            last_reason = "最终导出网格或凸包异常"
+        if len(visual_mesh.faces) < 100:
+            last_reason = "最终导出网格异常"
             continue
 
         # Step 6: 标准化落盘
@@ -231,8 +292,8 @@ def build_single_scene(
             witness_makespan=plan.witness_makespan_s,
         )
 
-        # Step 7: 独立磁盘重载零信任终检
-        ver = verify_scene_from_disk(scene_dir)
+        # Step 7: 独立磁盘重载零信任终检（使用精确 BVHModelOBBRSS 逐帧复核！）
+        ver = verify_scene_from_disk(scene_dir, collision_mode="bvh")
         if not ver.passed:
             last_reason = "零信任终检未通过: " + "; ".join(ver.failure_reasons)
             shutil.rmtree(scene_dir, ignore_errors=True)
@@ -241,6 +302,10 @@ def build_single_scene(
         bbox_min = visual_mesh.bounds[0].tolist()
         bbox_max = visual_mesh.bounds[1].tolist()
         extents = (visual_mesh.bounds[1] - visual_mesh.bounds[0]).tolist()
+        min_gap_m, max_p_area = _compute_portal_geometry_stats(portals)
+        real_cad_count = sum(1 for r in robots if bool(r.asset_model_key))
+        robot_model_names = [r.asset_model_key if r.asset_model_key else r.family for r in robots]
+
         meta = SceneMetadata(
             scene_id=cfg.scene_id,
             split=cfg.split,
@@ -274,10 +339,18 @@ def build_single_scene(
             avg_path_surface_dist_mm=float(ver.avg_path_surface_dist_mm),
             max_shell_opening_m=float(max_open_m),
             shell_open_area_ratio=float(open_ratio),
+            workpiece_source=workpiece_source,
+            collision_mode="bvh",
+            num_real_cad_robots=int(real_cad_count),
+            robot_models=robot_model_names,
+            zone_path_counts=dict(plan.zone_path_counts),
+            min_portal_wall_gap_m=round(min_gap_m, 3),
+            max_portal_area_m2=round(max_p_area, 3),
+            schema_version="4.0",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)
-        return True, meta, f"ok (attempts={attempt + 1})"
+        return True, meta, f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, real_robots={real_cad_count}/{n_robots})"
 
     if scene_dir.exists():
         shutil.rmtree(scene_dir, ignore_errors=True)

@@ -125,14 +125,19 @@ def build_urdf_string(spec: ManipulatorSpec) -> str:
             parts.append(_capsule_urdf_blocks(cap, palette[idx]))
         parts.append("  </link>")
 
-    # 6 个旋转关节
+    # 6 个旋转关节（支持真实工业 CAD 机器人的非零 joint_origins_rpy）
+    rpys = (
+        spec.joint_origins_rpy
+        if (spec.joint_origins_rpy and len(spec.joint_origins_rpy) == 6)
+        else [[0.0, 0.0, 0.0] for _ in range(6)]
+    )
     for j in range(6):
         parent = "base_link" if j == 0 else f"link_{j}"
         child = f"link_{j + 1}"
         parts.append(f'  <joint name="joint_{j + 1}" type="revolute">')
         parts.append(f'    <parent link="{parent}"/>')
         parts.append(f'    <child link="{child}"/>')
-        parts.append(f'    <origin xyz="{_fmt_vec(spec.joint_origins_xyz[j])}" rpy="0 0 0"/>')
+        parts.append(f'    <origin xyz="{_fmt_vec(spec.joint_origins_xyz[j])}" rpy="{_fmt_vec(rpys[j])}"/>')
         parts.append(f'    <axis xyz="{_fmt_vec(spec.joint_axes[j])}"/>')
         parts.append(
             f'    <limit lower="{spec.joint_lower_limits[j]:.6f}" '
@@ -141,7 +146,9 @@ def build_urdf_string(spec: ManipulatorSpec) -> str:
         )
         parts.append("  </joint>")
 
-    # 末端刚体工具连杆与 TCP 坐标系
+    # 末端刚体工具连杆与 TCP 坐标系（支持真实法兰偏移 flange_xyz / flange_rpy）
+    fl_xyz = spec.flange_xyz if (spec.flange_xyz and len(spec.flange_xyz) == 3) else [0.0, 0.0, 0.0]
+    fl_rpy = spec.flange_rpy if (spec.flange_rpy and len(spec.flange_rpy) == 3) else [0.0, 0.0, 0.0]
     parts.append('  <link name="tool_link">')
     parts.append(
         '    <inertial><origin xyz="0 0 0" rpy="0 0 0"/><mass value="1.5"/>'
@@ -154,7 +161,7 @@ def build_urdf_string(spec: ManipulatorSpec) -> str:
     parts.append('  <joint name="tool_fixed" type="fixed">')
     parts.append('    <parent link="link_6"/>')
     parts.append('    <child link="tool_link"/>')
-    parts.append('    <origin xyz="0 0 0" rpy="0 0 0"/>')
+    parts.append(f'    <origin xyz="{_fmt_vec(fl_xyz)}" rpy="{_fmt_vec(fl_rpy)}"/>')
     parts.append("  </joint>")
 
     parts.append('  <link name="tcp_frame"/>')

@@ -13,7 +13,7 @@ cd "$PROJ"
 MSG="${1:-chore: 更新最新代码与文档}"
 
 # 敏感与大文件安全拦截自检
-if git status --porcelain | grep -E "GEMINI\.md|datasets/|renders/|process_files/|\.conda_env/|\.cache/|\.tools/|\.(obj|npz|glb|png|html|blend|blend1)$" >/dev/null 2>&1; then
+if git status --porcelain | grep -E "GEMINI\.md|assets/|datasets/|renders/|process_files/|\.conda_env/|\.cache/|\.tools/|\.(obj|npz|glb|png|html|blend|blend1)$" >/dev/null 2>&1; then
   echo "[ERROR] 检测到严禁上传的敏感/数据集/大文件，请检查 .gitignore！"
   git status --short
   exit 1

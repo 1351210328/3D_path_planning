@@ -220,15 +220,17 @@ def generate_industrial_shell(
                     )
                 )
 
-        # 两侧直壁：3 舱每舱开设紧致真圆孔（直径 0.44~0.52m，相邻圆孔实心壁距 >= 0.45m！）
-        bay_xs = np.linspace(-hx, hx, 4)
+        # 两侧直壁：v4 弹性舱数/孔数（每侧 2~4 个紧致真圆孔）与弹性壁距（10~35cm，单孔直径严控 <= 0.59m！）
+        n_bays = int(rng.choice([2, 3, 4], p=[0.25, 0.45, 0.30]))
+        bay_xs = np.linspace(-hx, hx, n_bays + 1)
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
-            for bi in range(3):
+            for bi in range(n_bays):
                 bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
                 bcx = 0.5 * (bx0 + bx1)
                 bcz = 0.5 * (z_bot + wt + z_sh)
-                r_hole = float(np.clip(min(bx1 - bx0, z_sh - z_bot - wt) * 0.31, 0.275, 0.295))
+                r_max_bay = max(0.20, 0.5 * (bx1 - bx0) - 0.055)
+                r_hole = float(np.clip(min(r_max_bay, (z_sh - z_bot - wt) * 0.34), 0.22, 0.295))
                 parts.extend(
                     build_panel_with_circular_hole(
                         center=np.array([bcx, y_wall, bcz]),
@@ -261,11 +263,12 @@ def generate_industrial_shell(
                 )
                 pid += 1
 
-        for idx_f, xf in enumerate([-hx + 0.5 * wt, bay_xs[1], bay_xs[2], hx - 0.5 * wt]):
+        for idx_f, xf in enumerate(bay_xs):
+            x_place = float(xf + (0.5 * wt if idx_f == 0 else (-0.5 * wt if idx_f == len(bay_xs) - 1 else 0.0)))
             r_bulk = float(np.clip(min(hy * 0.44, h_total * 0.26), 0.23, 0.27))
             parts.extend(
                 build_panel_with_circular_hole(
-                    center=np.array([float(xf), 0.0, 0.5 * (z_bot + z_top)]),
+                    center=np.array([x_place, 0.0, 0.5 * (z_bot + z_top)]),
                     u_axis=np.array([0.0, 1.0, 0.0]),
                     v_axis=np.array([0.0, 0.0, 1.0]),
                     n_axis=np.array([1.0, 0.0, 0.0]),
@@ -276,14 +279,14 @@ def generate_industrial_shell(
                     num_sectors=10,
                 )
             )
-            if idx_f in (0, 3):
+            if idx_f in (0, len(bay_xs) - 1):
                 n_sign = -1.0 if idx_f == 0 else 1.0
                 portals.append(
                     PortalSpec(
                         portal_id=pid,
                         name=f"fuselage_end_portal_{idx_f}",
                         shape="circle",
-                        center=[float(xf), 0.0, float(0.5 * (z_bot + z_top))],
+                        center=[x_place, 0.0, float(0.5 * (z_bot + z_top))],
                         entry_normal=[n_sign, 0.0, 0.0],
                         tangent_u=[0.0, 1.0, 0.0],
                         tangent_v=[0.0, 0.0, 1.0],
@@ -299,16 +302,20 @@ def generate_industrial_shell(
         _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs, hy_top=hy_top)
 
     elif subtype == "multi_chamber_vault":
-        n_bays = int(rng.choice([2, 3]))
+        # v4 弹性舱数 1~4 + 弹性侧窗壁距（10~32cm），灵活覆盖 3~12 个紧致孔洞！
+        n_bays = int(rng.choice([1, 2, 3, 4], p=[0.15, 0.30, 0.35, 0.20]))
         bay_xs = np.linspace(-hx, hx, n_bays + 1)
+        wall_gap_v = float(rng.choice([0.10, 0.14, 0.20, 0.28, 0.35]))
         parts.append(manifold_box(np.array([-hx, -hy, z_bot]), np.array([hx, hy, z_bot + wt])))
 
         top_holes = []
-        for bi in range(n_bays):
+        n_top = int(rng.integers(1, min(3, n_bays) + 1))
+        top_bays = sorted(rng.choice(n_bays, size=n_top, replace=False).tolist())
+        for bi in top_bays:
             bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
             bcx = 0.5 * (bx0 + bx1)
-            tw = float(np.clip((bx1 - bx0) * 0.48, 0.44, 0.54))
-            th = float(np.clip(2.0 * hy * 0.36, 0.44, 0.54))
+            tw = float(np.clip((bx1 - bx0) * 0.52, 0.42, 0.54))
+            th = float(np.clip(2.0 * hy * 0.36, 0.42, 0.54))
             top_holes.append((bcx - 0.5 * tw, bcx + 0.5 * tw, -0.5 * th, 0.5 * th))
             portals.append(
                 PortalSpec(
@@ -341,14 +348,18 @@ def generate_industrial_shell(
             )
         )
 
+        # 按弹性壁距 wall_gap_v 在左右侧壁布设 2~4 个紧致方窗（单窗严控 <= 0.59m！）
+        n_side_wins = int(rng.choice([2, 3, 4], p=[0.35, 0.40, 0.25]))
+        ww_base = float(min(0.58, max(0.42, (2.0 * hx - 0.32 - (n_side_wins - 1) * wall_gap_v) / n_side_wins)))
+        total_span = n_side_wins * ww_base + (n_side_wins - 1) * wall_gap_v
+        x_start_w = -0.5 * total_span + 0.5 * ww_base
+        win_cxs = [x_start_w + k * (ww_base + wall_gap_v) for k in range(n_side_wins)]
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
             s_holes = []
-            for bi in range(n_bays):
-                bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
-                bcx = 0.5 * (bx0 + bx1)
-                ww = float(np.clip((bx1 - bx0) * 0.56, 0.52, 0.59))
-                wh = float(np.clip(h_total * 0.46, 0.52, 0.59))
+            for bi, bcx in enumerate(win_cxs):
+                ww = ww_base
+                wh = float(np.clip(h_total * 0.46, 0.48, 0.58))
                 vz = cz + float(rng.uniform(-0.08, 0.08))
                 s_holes.append((bcx - 0.5 * ww, bcx + 0.5 * ww, vz - 0.5 * wh, vz + 0.5 * wh))
                 portals.append(
@@ -364,8 +375,8 @@ def generate_industrial_shell(
                         height=wh,
                         wall_thickness=wt,
                         cavity_depth=float(hy * 1.75),
-                        cavity_bbox_min=[bx0 + wt, inner_min[1], inner_min[2]],
-                        cavity_bbox_max=[bx1 - wt, inner_max[1], inner_max[2]],
+                        cavity_bbox_min=inner_min,
+                        cavity_bbox_max=inner_max,
                     )
                 )
                 pid += 1
@@ -424,13 +435,18 @@ def generate_industrial_shell(
         parts.append(manifold_box(np.array([-hx, -hy, z_top - wt]), np.array([hx, hy, z_top])))
 
         collar_len = float(rng.uniform(0.07, 0.12))
-        xs_nozzle = [-hx * 0.44, hx * 0.44]
+        # v4 弹性喉颈孔数量（每侧 1~3 个）与弹性壁距（12~34cm！）
+        n_noz = int(rng.choice([1, 2, 3], p=[0.20, 0.50, 0.30]))
+        gap_noz = float(rng.choice([0.14, 0.20, 0.28, 0.36]))
+        nw_noz = float(min(0.56, max(0.44, (2.0 * hx - 0.45 - (n_noz - 1) * gap_noz) / n_noz)))
+        tot_n = n_noz * nw_noz + (n_noz - 1) * gap_noz
+        xs_nozzle = [-0.5 * tot_n + 0.5 * nw_noz + k * (nw_noz + gap_noz) for k in range(n_noz)]
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
             s_holes = []
             for ni, xn in enumerate(xs_nozzle):
-                nw = float(rng.uniform(0.54, 0.59))
-                nh = float(rng.uniform(0.54, 0.59))
+                nw = nw_noz
+                nh = float(rng.uniform(0.50, 0.58))
                 zc = cz + float(rng.uniform(-0.07, 0.07))
                 s_holes.append((xn - 0.5 * nw, xn + 0.5 * nw, zc - 0.5 * nh, zc + 0.5 * nh))
 

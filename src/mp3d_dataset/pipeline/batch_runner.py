@@ -51,6 +51,48 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
     tasks: List[SceneBuildConfig] = []
     global_idx = 0
 
+    # 支持显式指定原型展示清单（如 v4_prototype_12.yaml 精准指定 4 真实白车身 + 2 程序化白车身 + 3 工业 + 3 奇异）
+    explicit_list = cfg_dict.get("explicit_scenes")
+    if explicit_list:
+        dc_default = diff_cfgs.get("hard") or next(iter(diff_cfgs.values()))
+        for idx, item in enumerate(explicit_list):
+            split_name = str(item.get("split", "train"))
+            fam_name = str(item["topology_family"])
+            subtype_name = str(item["topology_subtype"])
+            dc = diff_cfgs.get(str(item.get("difficulty", "hard")), dc_default)
+            nr = item.get("num_robots", dc["num_robots"])
+            np_rng = item.get("num_paths", dc["num_paths"])
+            scene_id = str(item.get("scene_id", f"scene_{idx:05d}"))
+            tasks.append(
+                SceneBuildConfig(
+                    scene_id=scene_id,
+                    split=split_name,
+                    seed=int(item.get("seed", base_seed + idx * 37)),
+                    difficulty=str(item.get("difficulty", "hard")),
+                    topology_family=fam_name,
+                    topology_subtype=subtype_name,
+                    num_robots_range=(int(nr[0]), int(nr[1])),
+                    num_paths_range=(int(np_rng[0]), int(np_rng[1])),
+                    handoff_ratio_range=(float(dc["handoff_path_ratio"][0]), float(dc["handoff_path_ratio"][1])),
+                    free_space_ratio_range=(float(dc["free_space_path_ratio"][0]), float(dc["free_space_path_ratio"][1])),
+                    multi_mode_ratio=float(dc["multi_mode_ratio"]),
+                    clearance_range=(float(dc["clearance_m"][0]), float(dc["clearance_m"][1])),
+                    baffle_count_range=(int(dc["baffle_count"][0]), int(dc["baffle_count"][1])),
+                    path_step_m=float(cfg_dict.get("path_step_m", 0.036)),
+                    traj_dt_s=float(cfg_dict.get("traj_dt_s", 0.035)),
+                    coacd_threshold=float(cfg_dict.get("coacd_threshold", 0.068)),
+                    coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 64)),
+                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 56)),
+                    max_interior_j123_span_rad=float(
+                        dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.75))
+                    ),
+                    real_robot_ratio=float(cfg_dict.get("real_robot_ratio", 0.74)),
+                    min_required_paths=int(item.get("min_required_paths", cfg_dict.get("min_required_paths", 100))),
+                    max_retries=int(cfg_dict.get("max_retries_per_scene", 8)),
+                )
+            )
+        return tasks
+
     for split_name, split_count in splits.items():
         if split_count <= 0:
             continue
@@ -94,9 +136,11 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
                     coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 80)),
                     sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 62)),
                     max_interior_j123_span_rad=float(
-                        dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.72))
+                        dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.75))
                     ),
-                    max_retries=int(cfg_dict.get("max_retries_per_scene", 12)),
+                    real_robot_ratio=float(cfg_dict.get("real_robot_ratio", 0.74)),
+                    min_required_paths=int(cfg_dict.get("min_required_paths", 100)),
+                    max_retries=int(cfg_dict.get("max_retries_per_scene", 8)),
                 )
             )
             global_idx += 1

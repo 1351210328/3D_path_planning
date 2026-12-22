@@ -1,14 +1,18 @@
 """
-数据集核心数据结构与序列化契约（MP3D-Synth v3 Core Data Schema）。
+数据集核心数据结构与序列化契约（MP3D-Synth v4 Core Data Schema）。
 
 统一约定：
 - 全局右手笛卡尔坐标系，+Z 竖直向上，长度米（m），角度弧度（rad），时间秒（s）；
 - 所有单位四元数统一采用 [qx, qy, qz, qw]（标量在后）顺序；
-- v3 全高难贴面深角标准：
-  - 2~5 台粗壮实体异构固定底座 6R 机械臂；
-  - 2.6~3.8m 巨型封闭厚壁多腔带紧致窄洞工件（严格杜绝不规则大开口，相邻洞净壁距 >= 0.30m）；
-  - 五类贴面 6-DoF 目标路径（~27% 对侧跨窗深角 / ~33% 深腔隐蔽折角极窄窗 / ~18% 腔内跨洞换臂长缝 / ~12% 外凹槽深角 / ~10% 常规易达简单路径）；
-  - 严守臂-工件零碰撞、单臂零自碰、静态底座无重叠与全程 Home 连通，刻意保留并量化动态臂间冲突度供阶段二算法求解。
+- v4 真实工业资产 + 弹性多孔位 + 六大表面全覆盖百路径标准：
+  - 2~5 台异构固定底座 6R 工业机械臂（70~75% 真实 Isaac Sim 工业 CAD 机器人 + 25~30% 参数化 6R，无第七轴滑轨），
+    标配 F2 级 0.42~0.62m 细长折角点胶/焊枪与 0.50~0.85m 工业增高底座（Pedestal Riser）；
+  - 融合真实白车身（本地标定 SUV + 公开跑车/轿车/掀背车/越野皮卡白车身）与全尺寸程序化白车身/工业 CSG/密封奇异壳体，
+    单孔面积严格封顶、孔洞数量（2~10+）与相邻孔壁间距（0.08~0.45m）弹性取值；
+  - 单模型 >= 100 条（100~220 条）完整 6-DoF 贴面目标路径，全覆盖六大语义表面区
+    （内天花板 / 内侧板 / 内前后板 / 内底板折角 / 外天花板折槽 / <=10% 简单外路径），内腔占比 >= 80%；
+  - 严守臂-工件零碰撞（支持 coal BVH 精确三角网格与凸包双模）、单臂零自碰、静态底座无重叠与全程 Home 连通，
+    刻意解耦并量化动态臂间冲突度供阶段二多臂协同规划算法求解。
 """
 
 from __future__ import annotations
@@ -112,6 +116,16 @@ class ManipulatorSpec:
     approx_reach: float
     tool: ToolSpec
     urdf_relpath: str = ""
+    # v4 真实工业 CAD 机械臂扩展字段（全部带默认值，100% 向下兼容参数化 6R）
+    joint_origins_rpy: List[List[float]] = field(default_factory=lambda: [[0.0, 0.0, 0.0] for _ in range(6)])
+    flange_xyz: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    flange_rpy: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    custom_capsules: Optional[List[Dict[str, Any]]] = None
+    asset_model_key: str = ""
+    cad_mesh_dir: str = ""
+    pedestal_height: float = 0.0
+    paint_rgba: List[float] = field(default_factory=list)
+    tool_mesh_relpath: str = ""
 
 
 @dataclass
@@ -134,6 +148,9 @@ class TargetPathMeta:
     is_corner_seam: bool = False  # True 表示经双壁距离校验确属真实折角/死角缝
     surface_standoff_actual_m: float = 0.035  # 实测路点到工件三角网格的平均贴面距离（m）
     corridor_survival_rate: float = 1.0  # ±10° 关节微扰无工件碰存活率（越低越窄越难）
+    # v4 六大语义表面区：interior_ceiling | interior_side_wall | interior_front_rear |
+    # interior_floor_corner | exterior_ceiling_crease | simple_accessible_seam
+    surface_zone: str = "interior_side_wall"
     bidirectional: bool = True
     splittable: bool = True
 
@@ -204,6 +221,7 @@ class VerificationSummary:
     max_j123_work_range_rad: float = 0.0
     avg_path_surface_dist_mm: float = 0.0
     avg_corridor_survival_rate: float = 1.0
+    zone_coverage_ok: bool = True
     failure_reasons: List[str] = field(default_factory=list)
 
 
@@ -243,7 +261,15 @@ class SceneMetadata:
     avg_path_surface_dist_mm: float = 0.0
     max_shell_opening_m: float = 0.0
     shell_open_area_ratio: float = 0.0
-    schema_version: str = "3.0"
+    # v4 新增真实资产、碰撞模式、六区分布与弹性孔洞审计字段
+    workpiece_source: str = "procedural"  # "local_biw" | "public_biw" | "procedural"
+    collision_mode: str = "bvh"  # "bvh" | "hulls"
+    num_real_cad_robots: int = 0
+    robot_models: List[str] = field(default_factory=list)
+    zone_path_counts: Dict[str, int] = field(default_factory=dict)
+    min_portal_wall_gap_m: float = 0.0
+    max_portal_area_m2: float = 0.0
+    schema_version: str = "4.0"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",

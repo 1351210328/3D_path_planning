@@ -289,6 +289,7 @@ def compute_portal_retract_waypoints(
     retract_dist_m: float = 1.85,
     step_m: float = 0.085,
     rng: Optional[np.random.Generator] = None,
+    fast_mode: bool = False,
 ) -> Optional[List[np.ndarray]]:
     """
     v3 深腔与对侧跨窗双模无碰抽臂算法（Free-Wrist + 6-DoF Reverse-Retract Out of Narrow Portal）。
@@ -340,31 +341,31 @@ def compute_portal_retract_waypoints(
         candidate_paths_xyz.append(_polyline_pts([pos0, p_axial_mid, p_exit_base]))
 
     if cur_proj < -0.10:
-        for bias_v, bias_u in [(0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06)]:
+        bias_list = [(0.0, 0.0), (0.06, 0.0)] if fast_mode else [(0.0, 0.0), (0.06, 0.0), (-0.06, 0.0), (0.0, 0.06), (0.0, -0.06)]
+        for bias_v, bias_u in bias_list:
             p_mid = c + bias_v * tv + bias_u * tu
             p_out = p_exit_base + bias_v * tv + bias_u * tu
             candidate_paths_xyz.append(_polyline_pts([pos0, p_backoff, p_mid, p_out]))
-            candidate_paths_xyz.append(_polyline_pts([pos0, p_mid, p_out]))
+            if not fast_mode:
+                candidate_paths_xyz.append(_polyline_pts([pos0, p_mid, p_out]))
     else:
-        for bias_v in (0.0, 0.06, -0.06):
+        for bias_v in ((0.0,) if fast_mode else (0.0, 0.06, -0.06)):
             p_out = p_exit_base + bias_v * tv
             candidate_paths_xyz.append(_polyline_pts([pos0, p_out]))
 
     best_seq: List[np.ndarray] = [q_inside.copy()]
     best_min_proj = _min_arm_portal_proj(kin, q_inside, c, n_out)
 
-    # 优先使用 6-DoF 保姿抽臂（绝不会反折手腕把腕部留在洞内！）再试 3-DoF 自由腕抽臂，
-    # 且严格以整条臂（L2~L7）全部离开孔洞（min_arm_proj >= exit_clear_m）作为提前终止判据！
     for use_free_wrist in (False, True):
         for targets in candidate_paths_xyz:
             seq: List[np.ndarray] = [q_inside.copy()]
             q_prev = q_inside.copy()
             for p_tgt in targets:
                 if use_free_wrist:
-                    ok, q_nxt = kin.solve_ik_position_only(p_tgt, q_init=q_prev, max_iters=22, pos_tol=5e-3, damp=0.04)
+                    ok, q_nxt = kin.solve_ik_position_only(p_tgt, q_init=q_prev, max_iters=18, pos_tol=6e-3, damp=0.04)
                 else:
                     ok, q_nxt, _, _ = kin.solve_ik(
-                        p_tgt, quat0, q_init=q_prev, max_iters=26, pos_tol=2.0e-3, rot_tol=1.5e-2, min_j123=False
+                        p_tgt, quat0, q_init=q_prev, max_iters=22, pos_tol=2.5e-3, rot_tol=1.8e-2, min_j123=False
                     )
                 if not ok:
                     break
@@ -385,7 +386,8 @@ def compute_portal_retract_waypoints(
     # 策略 3（强力兜底）：若纯笛卡尔直抽未能让整条臂彻底退出洞外，从最靠外节点接力运行全连杆退洞树！
     if best_min_proj < exit_clear_m:
         rrt_rng = rng if rng is not None else np.random.default_rng(42)
-        tail = _portal_exit_rrt(kin, best_seq[-1], portal, invalid_fn, rrt_rng, max_iters=240, target_proj_m=exit_clear_m)
+        rrt_iters = 75 if fast_mode else 240
+        tail = _portal_exit_rrt(kin, best_seq[-1], portal, invalid_fn, rrt_rng, max_iters=rrt_iters, target_proj_m=exit_clear_m)
         if tail is not None and len(tail) >= 2:
             merged = best_seq + tail[1:]
             if _min_arm_portal_proj(kin, merged[-1], c, n_out) > best_min_proj:

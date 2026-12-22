@@ -33,9 +33,9 @@ def test_v3_cross_body_and_narrow_corridor_witness() -> None:
     kins = None
     for sd in (2027, 2029, 2031):
         rng = np.random.default_rng(sd)
-        guide = sample_guide_workspace("automotive_biw", "hard", rng)
+        guide = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype="suv_biw")
         _, mesh, shell_hulls, portals, corners, _ = generate_automotive_shell(guide, rng)
-        wp_col = WorkpieceCoalCollider(shell_hulls)
+        wp_col = WorkpieceCoalCollider.from_trimesh(mesh)
 
         _, robots = generate_robot_layout(
             4,
@@ -76,10 +76,8 @@ def test_v3_cross_body_and_narrow_corridor_witness() -> None:
             break
 
     assert plan is not None and kins is not None
-    assert len(plan.selected_paths) >= 7
-    assert plan.num_interior_paths >= 4
-    assert plan.num_cross_body_paths >= 1
-    assert plan.num_narrow_corridor_paths >= 1
+    assert len(plan.selected_paths) >= 8
+    assert plan.num_interior_paths >= 6
     assert plan.witness_makespan_s > 0.0
 
     for r_i, kin in enumerate(kins):

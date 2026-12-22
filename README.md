@@ -3,33 +3,28 @@
 本项目面向工业制造（汽车白模涂胶、焊接、滚边、打磨）及更广泛通用 3D 复杂多腔几何场景，研发通用的 **3D 空间多机械臂协同路径规划算法（Multi-Robot 3D Path Planning Algorithm）**。
 
 项目分两阶段推进：
-- **阶段一（已完成正式版交付）**：构建 100% 构造级保证可解（Feasibility by Construction）、采用 **Blender 5.2.6 LTS** 实体可视化审验的全高难封闭多腔窄洞虚拟数据集 **`MP3D-Synth v2`**（500 场景，`Train 400 / Val 50 / Test 50`）。
+- **阶段一（当前处于 `MP3D-Synth v4` 里程碑一：12 例审阅原型已通过零信任验收）**：构建融合真实工业机器人 CAD、真实/公开汽车白车身（Body-in-White, BIW）与弹性多孔通用复杂拓扑、单场景全表面六分区 ≥ 100 条 6-DoF 目标加工路径、100% 构造级保证可解（Feasibility by Construction）的虚拟基准数据集。
 - **阶段二（后续推进）**：基于该数据集研发最小化总完工时间（Makespan）的多机械臂无碰撞协同路径规划与任务分配算法。
 
 ---
 
-## 一、数据集核心特征（MP3D-Synth v2）
+## 一、MP3D-Synth v4 核心架构与指标升级
 
-1. **全高难统一标准（All-Hard Only）**：
-   - 取消 `Easy / Medium / Hard` 人为分级，全部 500 个场景均保持高难度紧致穿洞拓扑，通过连续物理指标（孔洞数、洞内路径数、最小工件净空、前三轴平均摆幅、动态臂间冲突帧数等）量化刻画复杂度。
-2. **2~5 台粗壮实体异构固定底座 6 轴串联臂（Heterogeneous Solid 6-DoF Manipulators）**：
-   - 机械臂数量严格控制在 $2 \sim 5$ 台，按真实工业机器人比例配置粗壮实体体态（底座半径 `0.155~0.185 m`、大臂直径约 `19 cm`、前臂直径约 `13 cm`、直枪/折角枪/L 型刚体工具），视觉体积与碰撞胶囊体（Capsule）1:1 严格一致；
-   - 覆盖 3 种工业运动学构型家族（`industrial_spherical` / `offset_wrist` / `compact_bent_elbow`）与 4 类工位布局（`bilateral_line` / `asymmetric_cluster` / `ceiling_floor_mix` / `ring_surround`），均导出标准 `URDF` 文件。
-3. **巨型封闭厚壁多腔带紧致孔洞 3D 工件（Full-Scale Closed-Shell Multi-Cavity Workpieces）**：
-   - 物理尺寸放大至真实大件级（均值 **`3.14 m × 1.86 m × 1.72 m`**），彻底告别底板搭积木形态，每个工件拥有完整封闭外墙/顶盖、深空腔与平均 **`7.85` 个**规整紧致孔洞（门窗框、天窗、真圆形检修/减重孔、凸出法兰套筒、高亏格贯通隧道）；
-   - 覆盖三大拓扑谱系共 **12 种子类型**：
-     - **类汽车白车身 `automotive_biw`（35%）**：`sedan_biw`、`suv_biw`、`hatchback_biw`、`van_frame`；
-     - **通用工业多腔体 `industrial_csg`（30%）**：`fuselage_bulkhead`、`multi_chamber_vault`、`flanged_pressure_hull`、`cellular_box_girder`；
-     - **奇异高亏格洞窟 `exotic_topology`（35%）**：`gyroid_monolith`、`torus_knot_vault`、`swiss_cavern`、`nested_geodesic_cage`。
-4. **6-DoF 穿洞加工路径 + RCM 前三轴幅度抑制 + 全程 Home 无碰可达**：
-   - 涵盖深腔钻洞路径（`portal_interior_seam`）、孔缘轮廓路径（`portal_rim_seam`）与跨洞换臂分段长路径（`cross_portal_handoff_seam`），均支持正反双向遍历与中途换臂分段；
-   - 洞内加工启用远心枢轴定向（Remote Center of Motion, RCM）与前三轴加权抑制（Min-J123），将作业前三轴平均摆幅压缩至 **`36.5°`**；
-   - 每一台机械臂均通过 **Reverse-Retract + 双向关节空间 Bi-RRT-Connect** 验证了从 `home_q` 出发绕障进洞到路径起点、加工完安全退洞返回 `home_q` 的完整无碰轨迹。
-5. **严守臂-工件零碰撞，刻意解耦并保留动态臂间冲突场景**：
-   - 500/500 场景经独立磁盘重载零信任核验：**臂-工件碰撞 = 0、单臂自碰 = 0、静态底座重叠 = 0、Home 连通率 = 100%**，中位最小工件净空收紧至 **`20.7 mm`**；
-   - 不在数据生成阶段人为消解多臂之间的动态干涉，80.8% 的场景自然包含多机动态冲突（均值 `380.6` 冲突帧/场景），为阶段二多臂协同避碰与调度算法提供真实的高价值冲突基准。
-6. **统一 3D 实体可视化管线（Blender 5.2.6 LTS）**：
-   - 内置 `Blender 5.2.6 LTS` 自动化 `bpy` 脚本，支持在服务器 GPU（Cycles OPTIX/CUDA）一键导出带 30 fps 关键帧动画的自包含 `.blend` 工程文件与四视角高清审图合图（含 X-Ray 透视与近距钻洞特写）。
+1. **真实工业机器人 CAD 混合池 + 涂装工站标定比例（70~75% Real Isaac CAD + 25~30% 参数化 6R）**：
+   - 机械臂数量严格控制在 2~5 台（固定底座 6 轴串联臂，不含第 7 轴滑轨），其中 70~75% 直接实例化来自 Isaac Sim 6.0 工业资产库的真实多品牌 6-DoF 工业机器人（Fanuc M-710iC/20M & 12L、Fanuc R-2000iD/210FH、Fanuc M-20iD、KUKA KR210 L150、Comau N-220-2.7、Kawasaki RS080N、Yaskawa NEX35、UR20），附带真实多连杆铸件 CAD 与精确拟合胶囊碰撞体；
+   - 全系标配对标 `涂装工站` 蔚来 F2 级细长折角/L 型/直杆点胶长枪（总长 `0.45~0.58 m`）与落地工业增高钢底座（Pedestal Riser），采用对标产线实测站位的 `pedestal_bilateral` / `ceiling_floor_mix` / `ring_surround` 工位布局。
+2. **真实/公开多车型汽车白车身 + 弹性多孔工业与奇异拓扑**：
+   - **汽车白车身 `automotive_biw`**：直接纳入 4 款真实全尺寸白车身（本地授权 SUV 白车身 + 公开 DrivAer 溜背跑车 + CCSA Toyota Yaris 掀背 + CCSA Toyota Camry 轿车，经降面清洗与门窗标定，仅存于服务器端 `assets/public_biw/`，绝不上传 GitHub）及程序化全尺寸 `sports_coupe_biw` / `sedan_biw` / `suv_biw` / `van_frame`；
+   - **弹性多孔工业大件 `industrial_csg` 与密封弹性奇异体 `exotic_topology`**：严守单孔面积/跨度上限与 3D 体素大开口审计门禁（奇异体单口 ≤ `0.66 m`，杜绝大豁口），同时放宽孔洞总数（2~11 弹性取值）与相邻孔洞实心壁柱净距（10~38 cm 弹性取值）。
+3. **单模型 ≥ 100 条全表面六分区密集 6-DoF 贴面路径**：
+   - 根据工件体量自适应生成 `100~180+` 条完整 6-DoF（位置 + 精确四元数）目标加工路径，支持双向遍历与中途换臂分段；
+   - 均匀覆盖全部六大语义表面区：**内表面天花板（`interior_ceiling`）、内表面侧板（`interior_side_wall`）、内表面前后板（`interior_front_rear`）、内表面底板折角（`interior_floor_corner`）、外表面天花板折槽（`exterior_ceiling_crease`）与简单外路径（`simple_accessible_seam`）**；
+   - 内腔深层贴面路径占比稳定在 **82%~85%**，简单外路径严格封顶 **≤ 10%**（实测 `7.4%~9.0%`），杜绝门窗框扎堆。
+4. **精确三角网格 BVH 零误差碰撞 + 前向同伦穿洞生长树 + 可行走廊贴面补采**：
+   - 碰撞引擎升级为基于 `coal.BVHModelOBBRSS` 的原始三角网格零封洞、零弦误差精确检测（约 `45 μs/次`）；
+   - 规划器采用「RCM 穿孔自对中前向同伦骨架树 + 8 滚转角热启动 6-DoF IK + 窄洞可行走廊贴面补采器 + 树内 LCA 连续拼接」，全部场景均经独立磁盘重载零信任核验：**臂-工件碰撞 = 0、单臂自碰 = 0、静态底座重叠 = 0、6-DoF 全覆盖 = 100.0%、Home-to-Home 连通 = 100%**，同时刻意解耦并保留丰富的多臂动态干涉冲突供阶段二算法求解。
+5. **统一 Blender 5.2.6 LTS 实体可视化管线**：
+   - 支持直接加载真实 Isaac Sim 多连杆 `.obj` CAD 铸件与工业钢制增高底座，输出自包含 30 fps 关键帧动画 `.blend` 工程与深蓝工业展厅四视角 Cycles 高清审图合图（含 X-Ray 半透六分区路径全景与近距穿洞特写）。
 
 ---
 
@@ -37,12 +32,13 @@
 
 ```text
 3D_path_planning/
-├── configs/                  # 数据集生成 YAML 配置文件（v2 原型 / v2 500 场景全量）
-├── docs/                     # 中文规范文档、生成原理与 v2 质量审计报告
-├── scripts/                  # 数据集构建、零信任全量核验、Blender 5.2.6 渲染与 GitHub 同步脚本
-├── src/mp3d_dataset/         # 核心 Python 包（机械臂/路径/封闭孔洞壳体/Bi-RRT/见证解/Blender/加载器）
-├── tests/                    # pytest 全量自动化单元测试套件（10 项测试）
-└── datasets/                 # 生成的虚拟数据集（仅保存在服务器端，已被 .gitignore 忽略）
+├── configs/                  # 数据集生成 YAML 配置文件（v4_prototype_12.yaml 等）
+├── docs/                     # 中文规范文档、生成原理与质量审计报告
+├── scripts/                  # 数据集构建、资产提取、零信任核验、Blender 5.2.6 渲染与 GitHub 同步脚本
+├── src/mp3d_dataset/         # 核心 Python 包（真实CAD/参数化机械臂、六分区路径、BVH碰撞、穿洞规划、Blender）
+├── tests/                    # pytest 全量自动化单元测试套件（15 项测试）
+├── assets/                   # 真实机器人 CAD 与真实白车身资产（仅保存在服务器端，已被 .gitignore 严格忽略）
+└── datasets/                 # 生成的虚拟数据集（仅保存在服务器端，已被 .gitignore 严格忽略）
 ```
 
 ---
@@ -54,28 +50,25 @@
 ```bash
 PROJ=/mnt/sdc/ubuntu/zbw/3D_path_planning
 export PYTHONPATH="$PROJ/src"
+export LD_LIBRARY_PATH="$PROJ/.conda_env/lib:${LD_LIBRARY_PATH:-}"
 export TMPDIR="$PROJ/.cache/tmp"
 export MPLCONFIGDIR="$PROJ/.cache/matplotlib"
 export XDG_CACHE_HOME="$PROJ/.cache/xdg_cache"
 export XDG_CONFIG_HOME="$PROJ/.cache/xdg_config"
 export HOME="$PROJ/.cache/home"
 
-# 1. 运行全量单元测试（10 项）
-"$PROJ/.conda_env/bin/pytest" -v "$PROJ/tests"
+# 1. 运行全量单元测试（15 项）
+"$PROJ/.conda_env/bin/pytest" -v "$PROJ/tests" --basetemp="$PROJ/.cache/tmp/pytest_v4"
 
-# 2. 生成 MP3D-Synth v2 全量数据集（500 场景）
-"$PROJ/.conda_env/bin/python" "$PROJ/scripts/generate_dataset.py" \
-  --config "$PROJ/configs/v2_dataset_full.yaml" --workers 72
+# 2. 生成 MP3D-Synth v4 里程碑一：12 个待审阅原型
+"$PROJ/.conda_env/bin/python" -u "$PROJ/scripts/generate_dataset.py" \
+  --config "$PROJ/configs/v4_prototype_12.yaml" --workers 12
 
-# 3. 独立零信任全量复核
-"$PROJ/.conda_env/bin/python" "$PROJ/scripts/verify_dataset.py" \
-  --dataset_dir "$PROJ/datasets/mp3d_v2" --workers 72
-
-# 4. 使用 Blender 5.2.6 LTS 导出自包含 .blend 动画工程与 Cycles GPU 四视角高清图
-"$PROJ/.conda_env/bin/python" "$PROJ/scripts/export_blender.py" \
-  --dataset_dir "$PROJ/datasets/mp3d_v2" \
-  --output_dir "$PROJ/renders/mp3d_v2_showcase" \
-  --max_scenes 12 --samples 48
+# 3. 使用 Blender 5.2.6 LTS 导出自包含 .blend 动画工程与 Cycles 四视角高清图
+"$PROJ/.conda_env/bin/python" -u "$PROJ/scripts/export_blender.py" \
+  --dataset_dir "$PROJ/datasets/mp3d_v4_prototype_12" \
+  --output_dir "$PROJ/datasets/mp3d_v4_prototype_12_renders" \
+  --all_scenes --workers 2 --samples 40 --res_x 960 --res_y 640
 ```
 
 ### 在阶段二算法代码中加载数据集
@@ -83,7 +76,7 @@ export HOME="$PROJ/.cache/home"
 ```python
 from mp3d_dataset.pipeline.loader import MP3DDataset
 
-dataset = MP3DDataset("/mnt/sdc/ubuntu/zbw/3D_path_planning/datasets/mp3d_v2", split="train")
+dataset = MP3DDataset("/mnt/sdc/ubuntu/zbw/3D_path_planning/datasets/mp3d_v4_prototype_12", split="train")
 sample = dataset.load_scene(0, include_witness=False)
 print(
     sample.metadata.scene_id,
@@ -91,7 +84,8 @@ print(
     len(sample.robots),
     len(sample.portals),
     len(sample.paths),
+    sample.metadata.zone_path_counts,
 )
 kins = sample.build_kinematics()
-wp_collider = sample.build_workpiece_collider()
+wp_collider = sample.build_workpiece_collider(collision_mode="bvh")
 ```

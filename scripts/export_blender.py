@@ -104,10 +104,10 @@ def _select_hero_frame_and_closeup(
         p_u = np.asarray(portal.tangent_u, dtype=np.float64)
         p_v = np.asarray(portal.tangent_v, dtype=np.float64)
         target = 0.58 * p_c + 0.42 * tcp_p
-        # 智能选择位于机械臂底座相反侧切向的偏角机位，绝不让底座/大臂挡住穿洞特写画面！
+        # 智能选择位于机械臂底座相反侧切向且略高远的偏角机位，绝不让底座/大臂挡住穿洞特写画面！
         side_u = -1.0 if float(np.dot(base_p - p_c, p_u)) >= 0.0 else 1.0
-        cam_pos = p_c + p_n * 1.48 + (side_u * 0.62) * p_u + 0.36 * p_v
-        cam_pos[2] = max(0.40, float(cam_pos[2]))
+        cam_pos = p_c + p_n * 2.05 + (side_u * 1.15) * p_u + 0.72 * p_v
+        cam_pos[2] = max(0.55, float(cam_pos[2]))
         return best_hero_idx, best_cu_idx, target, cam_pos
 
     if scene.portals:
@@ -159,9 +159,15 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         j_pos = np.zeros((F, 6, 3), dtype=np.float32)
         j_axis = np.zeros((F, 6, 3), dtype=np.float32)
         tcp_pos = np.zeros((F, 3), dtype=np.float32)
+        # v4 新增：导出 7 个连杆（base_link, link_1..link_6）的精确 Pinocchio 世界位姿供真实 Isaac CAD 网格渲染！
+        link_pos = np.zeros((F, 7, 3), dtype=np.float32)
+        link_quat_wxyz = np.zeros((F, 7, 4), dtype=np.float32)
 
-        joint_fids = [kin.model.getFrameId(f"link_{k + 1}") for k in range(6)]
+        link_fids = [kin.model.getFrameId("base_link")] + [kin.model.getFrameId(f"link_{k + 1}") for k in range(6)]
+        joint_fids = link_fids[1:]
         joint_local_axes = [np.asarray(ax, dtype=np.float64) for ax in kin.spec.joint_axes]
+
+        from scipy.spatial.transform import Rotation as _Rot
 
         for fi, orig_f in enumerate(frame_indices):
             q = scene.witness_joint_trajs[r_idx, orig_f]
@@ -173,6 +179,11 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
                 p1_w = M.rotation @ kin._cap_p1[ci] + M.translation
                 cap_p0[fi, ci] = p0_w
                 cap_p1[fi, ci] = p1_w
+            for lk, lfid in enumerate(link_fids):
+                Ml = kin.data.oMf[lfid]
+                link_pos[fi, lk] = Ml.translation
+                qxyzw = _Rot.from_matrix(Ml.rotation).as_quat()
+                link_quat_wxyz[fi, lk] = [qxyzw[3], qxyzw[0], qxyzw[1], qxyzw[2]]
             for ji in range(6):
                 Mj = kin.data.oMf[joint_fids[ji]]
                 j_pos[fi, ji] = Mj.translation
@@ -188,6 +199,8 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         arrays[f"r{r_idx}_joint_pos"] = j_pos
         arrays[f"r{r_idx}_joint_axis"] = j_axis
         arrays[f"r{r_idx}_tcp_pos"] = tcp_pos
+        arrays[f"r{r_idx}_link_pos"] = link_pos
+        arrays[f"r{r_idx}_link_quat_wxyz"] = link_quat_wxyz
 
     for p in scene.paths:
         arrays[f"path_{p.meta.path_id}_pos"] = np.asarray(p.positions, dtype=np.float32)
@@ -225,33 +238,36 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     canvas = Image.new("RGB", (w * 2 + gap * 3, h * 2 + header_h + gap * 3), (244, 246, 249))
     draw = ImageDraw.Draw(canvas)
 
-    f_title = _load_font(19)
-    f_sub = _load_font(15)
-    f_badge = _load_font(18)
+    f_title = _load_font(17)
+    f_sub = _load_font(13)
+    f_badge = _load_font(16)
 
     ext = meta.get("workpiece_extents_m", [0.0, 0.0, 0.0])
     ver = meta.get("verification") or {}
     min_cl_mm = float(ver.get("min_workpiece_clearance_m", 0.0)) * 1000.0
-    j123_deg = float(np.rad2deg(meta.get("avg_j123_work_range_rad", 0.0)))
-    conflicts = int(meta.get("inter_robot_conflict_frames", 0))
-    surf_mm = float(meta.get("avg_path_surface_dist_mm", 0.0))
-    surv_pct = float(meta.get("avg_corridor_survival_rate", 1.0)) * 100.0
-    max_open = float(meta.get("max_shell_opening_m", 0.0))
+    j123_deg = float(np.rad2deg(meta.get("avg_j123_work_range_rad", ver.get("avg_j123_work_range_rad", 0.0))))
+    conflicts = int(meta.get("inter_robot_conflict_frames", ver.get("inter_robot_collisions", 0)))
+    surf_mm = float(meta.get("avg_path_surface_dist_mm", ver.get("avg_path_surface_dist_mm", 0.0)))
+    n_real = int(meta.get("real_cad_robot_count", meta.get("num_real_cad_robots", 0)))
+    zc = meta.get("zone_path_counts") or {}
+    min_gap_cm = float(meta.get("min_portal_wall_gap_m", 0.0)) * 100.0
+    int_pct = 100.0 * meta.get("num_interior_paths", 0) / max(1, meta.get("num_paths", 1))
 
     line1 = (
-        f"MP3D-Synth v3 | {meta['scene_id']}  "
-        f"[{meta['topology_family']} / {meta['topology_subtype']}]  "
-        f"Workpiece: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m (MaxOpen: {max_open:.2f}m) | "
-        f"Robots: {meta['num_robots']} ({meta['layout_type']}) | Portals: {meta.get('num_portals', 0)}"
+        f"MP3D-Synth v4 | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
+        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | "
+        f"Robots: {meta['num_robots']} (RealCAD:{n_real}, {meta['layout_type']}) | "
+        f"Portals: {meta.get('num_portals', 0)} (MinGap:{min_gap_cm:.0f}cm)"
     )
     line2 = (
-        f"Paths: {meta['num_paths']} (Int:{meta.get('num_interior_paths',0)}, CrossBody:{meta.get('num_cross_body_paths',0)}, "
-        f"Corner:{meta.get('num_corner_paths',0)}, Handoff:{meta['num_handoff_paths']}, Simple:{meta.get('num_simple_paths',0)}) | "
-        f"SurfDist:{surf_mm:.1f}mm | Clear:{min_cl_mm:.1f}mm | CorrSurv:{surv_pct:.0f}% | J123:{j123_deg:.1f}deg | Conflict:{conflicts}f | "
-        f"Red=CrossBody Cyan=Corner Pink=Handoff Lime=Crease Blue=Simple"
+        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% | "
+        f"Ceil:{zc.get('interior_ceiling',0)} Side:{zc.get('interior_side_wall',0)} FR:{zc.get('interior_front_rear',0)} "
+        f"Flr:{zc.get('interior_floor_corner',0)} ExtC:{zc.get('exterior_ceiling_crease',0)} Smp:{zc.get('simple_accessible_seam',0)}) | "
+        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d Conf:{conflicts}f | "
+        f"Mag=IntCeil Cyn=IntSide Org=IntFR Gld=IntFlr Lim=ExtC Blu=Smp"
     )
-    draw.text((18, 14), line1, fill=(22, 28, 38), font=f_title)
-    draw.text((18, 52), line2, fill=(58, 68, 84), font=_load_font(15))
+    draw.text((16, 15), line1, fill=(22, 28, 38), font=f_title)
+    draw.text((16, 52), line2, fill=(52, 62, 78), font=f_sub)
 
     positions = [
         (gap, header_h + gap),
@@ -313,6 +329,8 @@ def render_single_scene(
         str(blend_out),
         "--views_dir",
         str(views_dir),
+        "--proj_root",
+        str(proj_root),
         "--samples",
         str(samples),
         "--res_x",
@@ -339,6 +357,8 @@ def main() -> None:
     parser.add_argument("--blender_bin", type=str, default=None, help="可选 Blender 可执行文件路径")
     parser.add_argument("--max_scenes", type=int, default=12, help="最多导出场景数（默认覆盖全部 12 种子类型）")
     parser.add_argument("--all_scenes", action="store_true", help="导出数据集内全部场景")
+    parser.add_argument("--scene_ids", type=str, default="", help="可选逗号分隔的指定场景 ID 列表")
+    parser.add_argument("--workers", type=int, default=1, help="并行渲染进程数")
     parser.add_argument("--samples", type=int, default=48, help="Cycles 采样数")
     parser.add_argument("--res_x", type=int, default=960, help="单视角宽度")
     parser.add_argument("--res_y", type=int, default=640, help="单视角高度")
@@ -353,7 +373,10 @@ def main() -> None:
         index = json.load(f)
 
     scenes = index["scenes"]
-    if args.all_scenes:
+    if args.scene_ids.strip():
+        want_ids = {x.strip() for x in args.scene_ids.split(",") if x.strip()}
+        selected = [s for s in scenes if s["scene_id"] in want_ids]
+    elif args.all_scenes:
         selected = scenes
     else:
         # 优先按不同 topology_subtype 各挑 1 个代表场景，展示完整多样性
@@ -374,17 +397,34 @@ def main() -> None:
                     if len(selected) >= args.max_scenes:
                         break
 
-    print(f"[ExportBlender] 共导出 {len(selected)} 个场景 -> {out_dir} (Blender={blender_bin})", flush=True)
-    for s in selected:
-        sdir = ds_dir / s["split"] / s["scene_id"]
-        render_single_scene(
-            sdir,
-            out_dir,
-            blender_bin,
-            samples=args.samples,
-            res_x=args.res_x,
-            res_y=args.res_y,
-        )
+    print(f"[ExportBlender] 共导出 {len(selected)} 个场景 -> {out_dir} (workers={args.workers}, Blender={blender_bin})", flush=True)
+    if args.workers <= 1 or len(selected) <= 1:
+        for s in selected:
+            sdir = ds_dir / s["split"] / s["scene_id"]
+            render_single_scene(
+                sdir,
+                out_dir,
+                blender_bin,
+                samples=args.samples,
+                res_x=args.res_x,
+                res_y=args.res_y,
+            )
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _job(s_item):
+            sdir = ds_dir / s_item["split"] / s_item["scene_id"]
+            return render_single_scene(
+                sdir,
+                out_dir,
+                blender_bin,
+                samples=args.samples,
+                res_x=args.res_x,
+                res_y=args.res_y,
+            )
+
+        with ThreadPoolExecutor(max_workers=int(args.workers)) as ex:
+            list(ex.map(_job, selected))
 
 
 if __name__ == "__main__":

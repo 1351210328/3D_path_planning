@@ -45,16 +45,24 @@ def generate_automotive_shell(
     z_hood = z_floor + body_h * float(rng.uniform(0.50, 0.58))
 
     subtype = guide.topology_subtype
-    if subtype == "sedan_biw":
-        x_firewall = hx * 0.42
-        x_roof_f = hx * 0.22
-        x_roof_r = -hx * 0.42
-        x_trunk = -hx * 0.62
+    if subtype == "sports_coupe_biw":
+        # 低矮宽体溜背双门跑车白车身（长引擎盖 + 大倾角 A 柱 + 溜背快背尾窗）
+        x_firewall = hx * 0.30
+        x_roof_f = hx * 0.06
+        x_roof_r = -hx * 0.44
+        x_trunk = -hx * 0.72
+        roof_y_ratio = 0.74
+        has_step_trunk = True
+    elif subtype == "sedan_biw":
+        x_firewall = hx * 0.40
+        x_roof_f = hx * 0.20
+        x_roof_r = -hx * 0.44
+        x_trunk = -hx * 0.64
         roof_y_ratio = 0.80
         has_step_trunk = True
     elif subtype == "suv_biw":
-        x_firewall = hx * 0.46
-        x_roof_f = hx * 0.28
+        x_firewall = hx * 0.44
+        x_roof_f = hx * 0.26
         x_roof_r = -hx * 0.88
         x_trunk = -hx * 0.96
         roof_y_ratio = 0.86
@@ -67,8 +75,8 @@ def generate_automotive_shell(
         roof_y_ratio = 0.90
         has_step_trunk = False
     else:  # hatchback_biw
-        x_firewall = hx * 0.44
-        x_roof_f = hx * 0.26
+        x_firewall = hx * 0.42
+        x_roof_f = hx * 0.24
         x_roof_r = -hx * 0.78
         x_trunk = -hx * 0.94
         roof_y_ratio = 0.84
@@ -235,27 +243,48 @@ def generate_automotive_shell(
     )
     pid += 1
 
-    # 4. 左右侧围与 4 个紧致车门洞（B 柱实心柱宽 >= 0.30m，门洞 0.48~0.58m！）
+    # 4. 左右侧围与弹性间距车门/侧窗孔洞（v4 放宽相邻窗柱距至 0.10~0.28m，单孔面积仍严格受控！）
     cabin_len = x_firewall - x_trunk
-    b_half = float(rng.uniform(0.15, 0.18))  # B 柱总宽 0.30~0.36m，满足相邻洞净距 >= 0.30m
-    front_door_span = (x_firewall - 0.10) - (x_b_pillar + b_half)
-    rear_door_span = (x_b_pillar - b_half) - (x_trunk + 0.10)
-    w_fd = float(np.clip(front_door_span * rng.uniform(0.78, 0.90), 0.50, 0.59))
-    w_rd = float(np.clip(rear_door_span * rng.uniform(0.78, 0.90), 0.50, 0.59))
-    cx_fd = 0.5 * ((x_b_pillar + b_half) + (x_firewall - 0.08))
-    cx_rd = 0.5 * ((x_trunk + 0.08) + (x_b_pillar - b_half))
-
+    # 真实汽车 B 柱/C 柱宽度灵活取值 10~28cm（跑车双门 1 窗/侧，轿车/SUV 2 窗/侧，厢式车 2~3 窗/侧）
+    pillar_gap = float(rng.choice([0.10, 0.14, 0.18, 0.22, 0.28]))
+    b_half = 0.5 * pillar_gap
     z_door_bot = z_floor + wt + float(rng.uniform(0.16, 0.24))
     z_door_top = z_roof - wt - float(rng.uniform(0.11, 0.16))
-    h_door = float(np.clip(z_door_top - z_door_bot, 0.50, 0.59))
+    h_door = float(np.clip(z_door_top - z_door_bot, 0.54, 0.64))
     z_door_mid = 0.5 * (z_door_bot + z_door_top)
     z_door_bot = z_door_mid - 0.5 * h_door
     z_door_top = z_door_mid + 0.5 * h_door
 
-    side_holes = [
-        (cx_rd - 0.5 * w_rd, cx_rd + 0.5 * w_rd, z_door_bot, z_door_top),
-        (cx_fd - 0.5 * w_fd, cx_fd + 0.5 * w_fd, z_door_bot, z_door_top),
-    ]
+    if subtype == "sports_coupe_biw":
+        # 双门跑车：每侧 1 个紧致主车门洞 + 1 个紧邻小后三角窗（两窗间实心 B 柱仅 10~18cm！）
+        w_fd = float(rng.uniform(0.56, 0.64))
+        w_qtr = float(rng.uniform(0.36, 0.46))
+        cx_fd = float(0.5 * (x_b_pillar + x_firewall) - 0.04)
+        cx_rd = float(cx_fd - 0.5 * w_fd - pillar_gap - 0.5 * w_qtr)
+        if cx_rd - 0.5 * w_qtr < x_trunk + 0.06:
+            cx_rd = x_trunk + 0.06 + 0.5 * w_qtr
+            cx_fd = cx_rd + 0.5 * w_qtr + pillar_gap + 0.5 * w_fd
+        w_rd = w_qtr
+        side_holes_spec = [("rear_quarter", cx_rd, w_rd), ("front_door", cx_fd, w_fd)]
+    elif subtype == "van_frame":
+        # 厢式框架车：每侧 3 个紧邻侧窗（窗柱距 10~22cm，单窗严控 <= 0.58m！）
+        w_win = float(min(0.62, max(0.46, (cabin_len - 0.20 - 2.0 * pillar_gap) / 3.0)))
+        cx_mid = 0.5 * (x_trunk + x_firewall)
+        step_x = w_win + pillar_gap
+        side_holes_spec = [
+            ("rear_window", cx_mid - step_x, w_win),
+            ("mid_door", cx_mid, w_win),
+            ("front_door", cx_mid + step_x, w_win),
+        ]
+    else:
+        # 轿车/SUV/掀背车：每侧 2 个紧致车门窗洞，按弹性柱距 pillar_gap（10~28cm）紧邻排布！
+        w_fd = float(np.clip((x_firewall - 0.12 - (x_b_pillar + b_half)) * 0.86, 0.54, 0.64))
+        w_rd = float(np.clip(((x_b_pillar - b_half) - (x_trunk + 0.12)) * 0.86, 0.54, 0.64))
+        cx_fd = float(x_b_pillar + b_half + 0.5 * w_fd + 0.01)
+        cx_rd = float(x_b_pillar - b_half - 0.5 * w_rd - 0.01)
+        side_holes_spec = [("rear_door", cx_rd, w_rd), ("front_door", cx_fd, w_fd)]
+
+    side_holes = [(cx - 0.5 * w, cx + 0.5 * w, z_door_bot, z_door_top) for _, cx, w in side_holes_spec]
     z_wall_top = min(z_roof - 0.02, z_door_top + 0.09)
     for side in (-1.0, 1.0):
         side_tag = "right" if side > 0 else "left"
@@ -288,7 +317,7 @@ def generate_automotive_shell(
                     np.array([x_trunk + 0.02, y_wall + 0.5 * wt, z_belt]),
                 )
             )
-        for door_name, d_cx, d_w in [("rear_door", cx_rd, w_rd), ("front_door", cx_fd, w_fd)]:
+        for door_name, d_cx, d_w in side_holes_spec:
             portals.append(
                 PortalSpec(
                     portal_id=pid,

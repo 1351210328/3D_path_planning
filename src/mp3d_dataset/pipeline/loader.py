@@ -57,7 +57,9 @@ class LoadedScene:
         return [RobotKinematics(r, urdf_path=self.scene_dir / r.urdf_relpath) for r in self.robots]
 
     def build_workpiece_collider(self) -> WorkpieceCoalCollider:
-        """基于精确零封洞凸包集合构建高速 coal 碰撞检测器。"""
+        """构建高速 coal 精确碰撞检测器（v4 优先使用零封洞三角网格 BVHModelOBBRSS，兼容凸包模式）。"""
+        if self.metadata.collision_mode == "bvh" or len(self.convex_hulls) == 0:
+            return WorkpieceCoalCollider.from_trimesh(self.visual_mesh)
         return WorkpieceCoalCollider(self.convex_hulls)
 
 
@@ -66,7 +68,7 @@ def load_scene_from_dir(scene_dir: str | Path, include_witness: bool = False) ->
     sdir = Path(scene_dir)
     meta = load_scene_metadata(sdir)
     mesh = trimesh.load(sdir / "workpiece_visual.obj", force="mesh")
-    hulls = load_convex_hulls(sdir)
+    hulls = load_convex_hulls(sdir) if (sdir / "workpiece_collision.npz").exists() else []
     robots = load_robots_json(sdir)
     paths = load_paths(sdir)
     portals = load_portals(sdir)

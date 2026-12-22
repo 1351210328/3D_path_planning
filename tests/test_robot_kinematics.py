@@ -68,6 +68,7 @@ def test_multi_robot_layout_max_5_and_diversity() -> None:
     )
     assert len(robots) == 5
     assert layout_type in {
+        "pedestal_bilateral",
         "bilateral_line",
         "ring_surround",
         "asymmetric_cluster",
@@ -80,3 +81,41 @@ def test_multi_robot_layout_max_5_and_diversity() -> None:
             assert np.linalg.norm(bases[i] - bases[j]) >= 0.75
     reaches = [r.approx_reach for r in robots]
     assert max(reaches) - min(reaches) > 0.01
+
+
+def test_real_isaac_robots_urdf_and_6dof_ik(tmp_path: Path) -> None:
+    """验证服务器端提取的全部 9 款真实 Isaac Sim 工业 CAD 机器人均可精确重建 URDF、零自碰待机并收敛 6-DoF IK。"""
+    from mp3d_dataset.robot.generator import build_isaac_manipulator_spec, load_isaac_robot_catalog
+    from mp3d_dataset.witness.collision import check_self_collision
+
+    catalog = load_isaac_robot_catalog()
+    if not catalog:
+        return  # 无服务器资产目录时静默跳过
+    rng = np.random.default_rng(404)
+    assert len(catalog) >= 6
+    for idx, tpl in enumerate(catalog):
+        spec = build_isaac_manipulator_spec(
+            robot_id=idx,
+            template=tpl,
+            rng=rng,
+            base_position=[0.0, -1.65, 0.55],
+            base_quaternion_xyzw=[0.0, 0.0, 0.0, 1.0],
+            mount_type="floor",
+            pedestal_height=0.55,
+        )
+        urdf_path = write_robot_urdf(spec, tmp_path / f"{spec.asset_model_key}.urdf")
+        kin_mem = RobotKinematics(spec)
+        kin_disk = RobotKinematics(spec, urdf_path=urdf_path)
+
+        q_gt = rng.uniform(kin_disk.q_min * 0.45, kin_disk.q_max * 0.45)
+        p_m, q_m = kin_mem.fk_tcp(q_gt)
+        p_d, q_d = kin_disk.fk_tcp(q_gt)
+        pe, re = pose_error(p_m, q_m, p_d, q_d)
+        assert pe < 1e-6 and re < 1e-6, f"{spec.asset_model_key} URDF FK 不一致"
+
+        q_init = np.clip(q_gt + rng.uniform(-0.25, 0.25, size=6), kin_disk.q_min, kin_disk.q_max)
+        ok, _, pe2, re2 = kin_disk.solve_ik(p_d, q_d, q_init=q_init)
+        assert ok and pe2 < 1e-3 and re2 < 5e-3, f"{spec.asset_model_key} 6-DoF IK 失败: {pe2}, {re2}"
+        # 确认至少存在一个零自碰待机姿
+        caps0 = kin_disk.fk_capsules_world(kin_disk.home_q)
+        assert isinstance(check_self_collision(caps0, margin=0.0), bool)
