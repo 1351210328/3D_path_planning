@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""
+MP3D-Synth v2 Blender 5.2.6 LTS 实体 3D 场景与 Cycles GPU 多视角渲染导出脚本。
+
+功能：
+1. 使用项目专属 Conda 环境中的 Pinocchio 精确计算全部机械臂连杆与关节轴线的 30 fps 世界变换；
+2. 自动识别最多机械臂正深入孔洞加工的“高光工作帧（hero_frame）”与最佳近距钻洞特写机位；
+3. 调用服务器本地 Blender 5.2.6 LTS（隔离 HOME/TMPDIR 至项目 .cache/ 内）构建实体场景，
+   保存自包含 `.blend` 工程文件并利用 RTX A6000 Cycles GPU 渲染 4 视角高清图；
+4. 自动拼接为带中文信息头栏与图例说明的 2×2 高分辨率审图大图（PNG）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import pinocchio as pin
+from PIL import Image, ImageDraw, ImageFont
+
+from mp3d_dataset.pipeline.loader import load_scene_from_dir
+
+
+def _find_blender_bin(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    # 优先使用服务器项目目录内置便携版 Blender 5.2.6 LTS
+    proj_root = Path(__file__).resolve().parents[1]
+    local_bin = proj_root / ".tools" / "blender-5.2.6" / "blender"
+    if local_bin.exists():
+        return local_bin
+    sys_bin = shutil.which("blender")
+    if sys_bin:
+        return Path(sys_bin)
+    raise FileNotFoundError("未找到 Blender 可执行文件，请通过 --blender_bin 指定路径。")
+
+
+def _select_hero_frame_and_closeup(
+    scene,
+    kins,
+    frame_indices: np.ndarray,
+) -> Tuple[int, int, np.ndarray, np.ndarray]:
+    """
+    分别自动挑选：
+    1. hero_sub_idx（全景高光帧）：最多机械臂同时处于活跃加工（尤其深腔作业）的帧；
+    2. closeup_sub_idx（近距穿洞特写帧）：存在粗壮机械臂前臂真正深入某紧致孔洞中央加工的帧，
+       并智能计算侧向避开大臂遮挡的绝佳近距特写相机位姿！
+    返回: (hero_sub_idx, closeup_sub_idx, closeup_target, closeup_cam)
+    """
+    assignments = scene.witness_assignments or []
+    path_by_id = {p.meta.path_id: p for p in scene.paths}
+    portal_by_id = {p.portal_id: p for p in scene.portals}
+
+    best_hero_idx = len(frame_indices) // 2
+    best_hero_score = -1.0
+
+    best_cu_idx = best_hero_idx
+    best_cu_score = -1.0
+    best_cu_info = None  # (portal_spec, tcp_pos, base_pos)
+
+    for sub_i, orig_f in enumerate(frame_indices):
+        hero_score = 0.0
+        for a in assignments:
+            if a.start_frame_idx <= orig_f <= a.end_frame_idx:
+                p = path_by_id.get(a.path_id)
+                if p is not None and p.meta.is_interior:
+                    hero_score += 3.5
+                    portal = portal_by_id.get(p.meta.portal_id)
+                    if portal is not None:
+                        q_f = scene.witness_joint_trajs[a.robot_id, orig_f]
+                        tcp_p, _ = kins[a.robot_id].fk_tcp(q_f)
+                        p_c = np.asarray(portal.center, dtype=np.float64)
+                        p_n = np.asarray(portal.entry_normal, dtype=np.float64)
+                        depth_in = float(np.dot(p_c - tcp_p, p_n))
+                        # 优先挑选侧向水平孔洞且深入程度恰到好处（0.15~0.55m）的精彩钻洞帧
+                        cu_score = (2.0 if abs(p_n[2]) < 0.5 else 0.8) + max(0.0, min(0.6, depth_in)) * 3.0
+                        if cu_score > best_cu_score:
+                            best_cu_score = cu_score
+                            best_cu_idx = sub_i
+                            best_cu_info = (portal, tcp_p, np.asarray(scene.robots[a.robot_id].base_position, dtype=np.float64))
+                else:
+                    hero_score += 1.0
+        if hero_score > best_hero_score:
+            best_hero_score = hero_score
+            best_hero_idx = sub_i
+
+    wp_center = 0.5 * (scene.visual_mesh.bounds[0] + scene.visual_mesh.bounds[1])
+    if best_cu_info is not None:
+        portal, tcp_p, base_p = best_cu_info
+        p_c = np.asarray(portal.center, dtype=np.float64)
+        p_n = np.asarray(portal.entry_normal, dtype=np.float64)
+        p_u = np.asarray(portal.tangent_u, dtype=np.float64)
+        p_v = np.asarray(portal.tangent_v, dtype=np.float64)
+        target = 0.58 * p_c + 0.42 * tcp_p
+        # 智能选择位于机械臂底座相反侧切向的偏角机位，绝不让底座/大臂挡住穿洞特写画面！
+        side_u = -1.0 if float(np.dot(base_p - p_c, p_u)) >= 0.0 else 1.0
+        cam_pos = p_c + p_n * 1.48 + (side_u * 0.62) * p_u + 0.36 * p_v
+        cam_pos[2] = max(0.40, float(cam_pos[2]))
+        return best_hero_idx, best_cu_idx, target, cam_pos
+
+    if scene.portals:
+        portal = scene.portals[0]
+        p_c = np.asarray(portal.center, dtype=np.float64)
+        p_n = np.asarray(portal.entry_normal, dtype=np.float64)
+        p_u = np.asarray(portal.tangent_u, dtype=np.float64)
+        cam_pos = p_c + p_n * 1.55 + p_u * 0.55 + np.array([0.0, 0.0, 0.35])
+        return best_hero_idx, best_hero_idx, p_c, cam_pos
+
+    return best_hero_idx, best_hero_idx, wp_center, wp_center + np.array([1.6, -1.6, 0.9])
+
+
+def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -> Dict[str, Any]:
+    """在 Conda 环境内提取 Pinocchio 精确运动学世界坐标并打包为轻量 .npz 供 Blender 使用。"""
+    scene = load_scene_from_dir(scene_dir, include_witness=True)
+    kins = scene.build_kinematics()
+    N, T, _ = scene.witness_joint_trajs.shape
+
+    n_sub = min(max_frames, T)
+    frame_indices = np.unique(np.linspace(0, T - 1, n_sub, dtype=int))
+    F = len(frame_indices)
+
+    hero_sub_idx, closeup_sub_idx, cu_target, cu_cam = _select_hero_frame_and_closeup(scene, kins, frame_indices)
+
+    arrays: Dict[str, Any] = {
+        "num_robots": np.array(N, dtype=np.int32),
+        "num_frames": np.array(F, dtype=np.int32),
+        "hero_frame": np.array(hero_sub_idx, dtype=np.int32),
+        "closeup_frame": np.array(closeup_sub_idx, dtype=np.int32),
+        "topology_family": np.array(scene.metadata.topology_family),
+        "wp_verts": np.asarray(scene.visual_mesh.vertices, dtype=np.float32),
+        "wp_faces": np.asarray(scene.visual_mesh.faces, dtype=np.int32),
+        "closeup_target": np.asarray(cu_target, dtype=np.float64),
+        "closeup_cam": np.asarray(cu_cam, dtype=np.float64),
+        "robots_meta_json": np.array(json.dumps([asdict(r) for r in scene.robots], ensure_ascii=False)),
+        "paths_meta_json": np.array(json.dumps([asdict(p.meta) for p in scene.paths], ensure_ascii=False)),
+    }
+
+    bbox_min = scene.visual_mesh.bounds[0].copy()
+    bbox_max = scene.visual_mesh.bounds[1].copy()
+
+    for r_idx, kin in enumerate(kins):
+        n_caps = len(kin.capsules_local)
+        cap_p0 = np.zeros((F, n_caps, 3), dtype=np.float32)
+        cap_p1 = np.zeros((F, n_caps, 3), dtype=np.float32)
+        cap_r = np.array([float(c.radius) for c in kin.capsules_local], dtype=np.float32)
+        cap_jids = np.array([int(c.parent_joint_idx) for c in kin.capsules_local], dtype=np.int32)
+        j_pos = np.zeros((F, 6, 3), dtype=np.float32)
+        j_axis = np.zeros((F, 6, 3), dtype=np.float32)
+        tcp_pos = np.zeros((F, 3), dtype=np.float32)
+
+        joint_fids = [kin.model.getFrameId(f"link_{k + 1}") for k in range(6)]
+        joint_local_axes = [np.asarray(ax, dtype=np.float64) for ax in kin.spec.joint_axes]
+
+        for fi, orig_f in enumerate(frame_indices):
+            q = scene.witness_joint_trajs[r_idx, orig_f]
+            pin.forwardKinematics(kin.model, kin.data, q)
+            pin.updateFramePlacements(kin.model, kin.data)
+            for ci, fid in enumerate(kin.capsule_frame_ids):
+                M = kin.data.oMf[fid]
+                p0_w = M.rotation @ kin._cap_p0[ci] + M.translation
+                p1_w = M.rotation @ kin._cap_p1[ci] + M.translation
+                cap_p0[fi, ci] = p0_w
+                cap_p1[fi, ci] = p1_w
+            for ji in range(6):
+                Mj = kin.data.oMf[joint_fids[ji]]
+                j_pos[fi, ji] = Mj.translation
+                j_axis[fi, ji] = Mj.rotation @ joint_local_axes[ji]
+            tcp_pos[fi] = kin.data.oMf[kin.tcp_frame_id].translation
+
+        bbox_min = np.minimum(bbox_min, cap_p0.reshape(-1, 3).min(axis=0) - 0.15)
+        bbox_max = np.maximum(bbox_max, cap_p1.reshape(-1, 3).max(axis=0) + 0.15)
+        arrays[f"r{r_idx}_cap_p0"] = cap_p0
+        arrays[f"r{r_idx}_cap_p1"] = cap_p1
+        arrays[f"r{r_idx}_cap_r"] = cap_r
+        arrays[f"r{r_idx}_cap_jids"] = cap_jids
+        arrays[f"r{r_idx}_joint_pos"] = j_pos
+        arrays[f"r{r_idx}_joint_axis"] = j_axis
+        arrays[f"r{r_idx}_tcp_pos"] = tcp_pos
+
+    for p in scene.paths:
+        arrays[f"path_{p.meta.path_id}_pos"] = np.asarray(p.positions, dtype=np.float32)
+
+    arrays["scene_bbox_min"] = np.asarray(bbox_min, dtype=np.float64)
+    arrays["scene_bbox_max"] = np.asarray(bbox_max, dtype=np.float64)
+
+    payload_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(payload_path, **arrays)
+    return asdict(scene.metadata)
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for cand in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(cand).exists():
+            return ImageFont.truetype(cand, size=size)
+    return ImageFont.load_default()
+
+
+def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -> None:
+    """将 4 张 Blender Cycles 视角渲染图拼接为带清晰工程指标标题栏的 2×2 大图。"""
+    files = [
+        ("1. Isometric Overview (Solid Steel)", views_dir / "view1_iso_front.png"),
+        ("2. Opposite Rear-Side Overview", views_dir / "view2_iso_rear.png"),
+        ("3. X-Ray Translucent Cavity View", views_dir / "view3_xray_cavity.png"),
+        ("4. Close-Up Portal Threading View", views_dir / "view4_portal_closeup.png"),
+    ]
+    imgs = [Image.open(p).convert("RGB") for _, p in files]
+    w, h = imgs[0].size
+    header_h = 92
+    gap = 10
+    canvas = Image.new("RGB", (w * 2 + gap * 3, h * 2 + header_h + gap * 3), (244, 246, 249))
+    draw = ImageDraw.Draw(canvas)
+
+    f_title = _load_font(24)
+    f_sub = _load_font(17)
+    f_badge = _load_font(18)
+
+    ext = meta.get("workpiece_extents_m", [0.0, 0.0, 0.0])
+    ver = meta.get("verification") or {}
+    min_cl_mm = float(ver.get("min_workpiece_clearance_m", 0.0)) * 1000.0
+    j123_deg = float(np.rad2deg(meta.get("avg_j123_work_range_rad", 0.0)))
+    conflicts = int(meta.get("inter_robot_conflict_frames", 0))
+
+    line1 = (
+        f"MP3D-Synth v2 | {meta['scene_id']}  "
+        f"[{meta['topology_family']} / {meta['topology_subtype']}]  "
+        f"Workpiece: {ext[0]:.2f}m x {ext[1]:.2f}m x {ext[2]:.2f}m"
+    )
+    line2 = (
+        f"Robots: {meta['num_robots']} ({meta['layout_type']}) | "
+        f"Portals: {meta.get('num_portals', 0)} | "
+        f"Paths: {meta['num_paths']} (Interior: {meta.get('num_interior_paths', 0)}, Handoff: {meta['num_handoff_paths']}) | "
+        f"Min WP Clear: {min_cl_mm:.1f}mm | Avg J123: {j123_deg:.1f} deg | Inter-Arm Conflicts: {conflicts}f | "
+        f"Cyan=Interior  Lime=Rim  Pink=Handoff"
+    )
+    draw.text((20, 14), line1, fill=(22, 28, 38), font=f_title)
+    draw.text((20, 52), line2, fill=(58, 68, 84), font=f_sub)
+
+    positions = [
+        (gap, header_h + gap),
+        (w + gap * 2, header_h + gap),
+        (gap, header_h + h + gap * 2),
+        (w + gap * 2, header_h + h + gap * 2),
+    ]
+    for (label, _), im, (px, py) in zip(files, imgs, positions):
+        canvas.paste(im, (px, py))
+        # 半透明感深色标签角标
+        draw.rectangle([px + 10, py + 10, px + 390, py + 42], fill=(20, 26, 36))
+        draw.text((px + 20, py + 16), label, fill=(242, 246, 252), font=f_badge)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png, optimize=True)
+
+
+def render_single_scene(
+    scene_dir: Path,
+    out_dir: Path,
+    blender_bin: Path,
+    samples: int = 48,
+    res_x: int = 960,
+    res_y: int = 640,
+    max_frames: int = 96,
+) -> Tuple[Path, Path]:
+    """导出单个场景的 .blend 文件与 2×2 Cycles GPU 渲染合图。"""
+    proj_root = Path(__file__).resolve().parents[1]
+    cache_tmp = proj_root / ".cache" / "tmp" / f"blender_{scene_dir.name}"
+    cache_home = proj_root / ".cache" / "home"
+    cache_tmp.mkdir(parents=True, exist_ok=True)
+    cache_home.mkdir(parents=True, exist_ok=True)
+
+    payload_path = cache_tmp / "payload.npz"
+    views_dir = cache_tmp / "views"
+    meta = _build_payload(scene_dir, payload_path, max_frames=max_frames)
+
+    tag = f"{meta['scene_id']}_{meta['topology_family']}_{meta['topology_subtype']}"
+    blend_out = out_dir / f"{tag}.blend"
+    png_out = out_dir / f"{tag}_cycles4view.png"
+
+    blender_script = proj_root / "src" / "mp3d_dataset" / "viz" / "blender_scene.py"
+    env = os.environ.copy()
+    env["HOME"] = str(cache_home)
+    env["TMPDIR"] = str(cache_tmp)
+    env["XDG_CACHE_HOME"] = str(proj_root / ".cache" / "xdg_cache")
+    env["XDG_CONFIG_HOME"] = str(proj_root / ".cache" / "xdg_config")
+
+    cmd = [
+        str(blender_bin),
+        "--background",
+        "--factory-startup",
+        "--python",
+        str(blender_script),
+        "--",
+        "--payload",
+        str(payload_path),
+        "--blend_out",
+        str(blend_out),
+        "--views_dir",
+        str(views_dir),
+        "--samples",
+        str(samples),
+        "--res_x",
+        str(res_x),
+        "--res_y",
+        str(res_y),
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout[-2000:])
+        print(res.stderr[-2000:])
+        raise RuntimeError(f"Blender 渲染失败 ({scene_dir.name}), exit={res.returncode}")
+
+    _compose_4view_sheet(views_dir, png_out, meta)
+    shutil.rmtree(cache_tmp, ignore_errors=True)
+    print(f"[ExportBlender] 完成: {blend_out.name} & {png_out.name}", flush=True)
+    return blend_out, png_out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="使用 Blender 5.2.6 LTS 导出实体 .blend 场景与 Cycles 多视角审图")
+    parser.add_argument("--dataset_dir", type=str, required=True, help="数据集根目录")
+    parser.add_argument("--output_dir", type=str, required=True, help="输出目录（保存 .blend 与 .png）")
+    parser.add_argument("--blender_bin", type=str, default=None, help="可选 Blender 可执行文件路径")
+    parser.add_argument("--max_scenes", type=int, default=12, help="最多导出场景数（默认覆盖全部 12 种子类型）")
+    parser.add_argument("--all_scenes", action="store_true", help="导出数据集内全部场景")
+    parser.add_argument("--samples", type=int, default=48, help="Cycles 采样数")
+    parser.add_argument("--res_x", type=int, default=960, help="单视角宽度")
+    parser.add_argument("--res_y", type=int, default=640, help="单视角高度")
+    args = parser.parse_args()
+
+    ds_dir = Path(args.dataset_dir)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    blender_bin = _find_blender_bin(args.blender_bin)
+
+    with open(ds_dir / "dataset_index.json", "r", encoding="utf-8") as f:
+        index = json.load(f)
+
+    scenes = index["scenes"]
+    if args.all_scenes:
+        selected = scenes
+    else:
+        # 优先按不同 topology_subtype 各挑 1 个代表场景，展示完整多样性
+        seen_subtypes: set = set()
+        selected = []
+        for s in scenes:
+            st = s["topology_subtype"]
+            if st not in seen_subtypes:
+                selected.append(s)
+                seen_subtypes.add(st)
+                if len(selected) >= args.max_scenes:
+                    break
+        if len(selected) < min(args.max_scenes, len(scenes)):
+            picked_ids = {s["scene_id"] for s in selected}
+            for s in scenes:
+                if s["scene_id"] not in picked_ids:
+                    selected.append(s)
+                    if len(selected) >= args.max_scenes:
+                        break
+
+    print(f"[ExportBlender] 共导出 {len(selected)} 个场景 -> {out_dir} (Blender={blender_bin})", flush=True)
+    for s in selected:
+        sdir = ds_dir / s["split"] / s["scene_id"]
+        render_single_scene(
+            sdir,
+            out_dir,
+            blender_bin,
+            samples=args.samples,
+            res_x=args.res_x,
+            res_y=args.res_y,
+        )
+
+
+if __name__ == "__main__":
+    main()

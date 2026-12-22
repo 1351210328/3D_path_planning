@@ -1,56 +1,89 @@
 """
-多形态机械臂工位布局生成器（Multi-Robot Cell Layout Generator）。
+面向巨型封闭带孔工件的 2~5 臂无碰工位布局生成器（v2 Portal-Aware Layout Generator）。
 
-支持 5 类工业与通用空间站位模式：
-- bilateral_line: 类汽车涂装/焊接产线的双侧多机排布；
-- ring_surround: 环形/多边形包围排布；
-- asymmetric_cluster: 非对称方位与高低错台排布；
-- ceiling_floor_mix: 地面立装 + 顶部龙门倒挂混合立体围合；
-- wall_tilted_mix: 地面立装 + 侧壁挂装/斜台底座混合排布。
-
-自动校验底座间防干涉以及多臂工作空间在核心工件区的重叠度。
+核心职责：
+1. 严格限制机械臂数量在 2~5 台；
+2. 结合巨型 3D 工件（2.6~3.8m）的实际包围盒与孔洞朝向（Portals），在工件外侧合理部署机械臂，
+   使每台臂覆盖 1 个或多个相邻紧致孔洞，同时多臂之间保持强工作空间重叠；
+3. 严守底座与工件 0 碰撞、底座间无静态重叠，并自动校准每台臂的初始待机姿 home_q 与庞大主壳体严格无碰。
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..schema import ManipulatorSpec
+from ..schema import ManipulatorSpec, PortalSpec
+from ..witness.collision import WorkpieceCoalCollider, check_self_collision
 from .generator import generate_manipulator_spec
+from .kinematics import RobotKinematics
 
 
-def _yaw_towards_origin(pos: np.ndarray, target: np.ndarray) -> float:
-    """计算使底座 +X 朝向目标中心点的偏航角（rad）。"""
+def _make_base_quat(
+    mount_type: str,
+    pos: np.ndarray,
+    target: np.ndarray,
+    rng: np.random.Generator,
+) -> List[float]:
+    """根据安装形态生成指向目标孔洞/工件中心的底座四元数 [qx, qy, qz, qw]。"""
     d = target - pos
-    return float(np.arctan2(d[1], d[0]))
-
-
-def _make_base_quat(mount_type: str, pos: np.ndarray, center: np.ndarray, rng: np.random.Generator) -> List[float]:
-    """根据安装方式生成指向工作区中心的合理底座四元数 [qx, qy, qz, qw]。"""
-    yaw = _yaw_towards_origin(pos, center) + float(rng.uniform(-0.22, 0.22))
+    yaw = float(np.arctan2(d[1], d[0])) + float(rng.uniform(-0.16, 0.16))
     if mount_type == "floor":
         rot = Rotation.from_euler("z", yaw)
     elif mount_type == "ceiling":
-        # 顶置倒挂：绕 X 翻转 180 度使局部 +Z 朝下指向工作区
         rot = Rotation.from_euler("z", yaw) * Rotation.from_euler("x", np.pi)
     elif mount_type == "wall":
-        # 侧壁水平挂装：局部 +Z 朝向中心点水平方向
-        dir_xy = center[:2] - pos[:2]
+        dir_xy = target[:2] - pos[:2]
         n = float(np.linalg.norm(dir_xy))
-        if n < 1e-6:
-            dir_xy = np.array([1.0, 0.0])
-        else:
-            dir_xy /= n
-        wall_yaw = float(np.arctan2(dir_xy[1], dir_xy[0]))
+        wall_yaw = float(np.arctan2(dir_xy[1], dir_xy[0])) if n > 1e-6 else 0.0
         rot = Rotation.from_euler("z", wall_yaw) * Rotation.from_euler("y", np.pi / 2.0)
     else:
-        # tilted：斜台安装（绕局部 Y 前倾 20~35 度）
-        tilt = float(rng.uniform(np.deg2rad(18.0), np.deg2rad(35.0)))
+        tilt = float(rng.uniform(np.deg2rad(15.0), np.deg2rad(28.0)))
         rot = Rotation.from_euler("z", yaw) * Rotation.from_euler("y", tilt)
     return rot.as_quat().tolist()
+
+
+def _calibrate_home_against_workpiece(
+    spec: ManipulatorSpec,
+    wp_collider: Optional[WorkpieceCoalCollider],
+    rng: np.random.Generator,
+    min_clearance: float = 0.08,
+) -> None:
+    """校验并校准单台机械臂的 home_q，确保其初始待机姿严格无自碰且与巨型工件保持安全净空。"""
+    kin = RobotKinematics(spec)
+
+    def _ok(q: np.ndarray) -> bool:
+        caps = kin.fk_capsules_world(q)
+        if check_self_collision(caps, margin=0.006):
+            return False
+        if wp_collider is not None and wp_collider.robot_min_distance(caps) < min_clearance:
+            return False
+        return True
+
+    if _ok(kin.home_q):
+        return
+
+    # 优先在外仰收拢的待机扇区中寻找安全 home_q
+    candidates = [
+        np.array([0.0, -0.85, -0.55, 0.0, 0.45, 0.0]),
+        np.array([0.0, -1.05, -0.35, 0.0, 0.35, 0.0]),
+        np.array([0.35, -0.80, -0.60, 0.0, 0.50, 0.0]),
+        np.array([-0.35, -0.80, -0.60, 0.0, 0.50, 0.0]),
+        np.array([np.pi, -0.55, -0.45, 0.0, 0.40, 0.0]),
+    ]
+    for q_try in candidates:
+        q_c = np.clip(q_try, kin.q_min, kin.q_max)
+        if _ok(q_c):
+            spec.home_q = q_c.tolist()
+            return
+
+    for _ in range(100):
+        q_try = rng.uniform(kin.q_min * 0.78, kin.q_max * 0.78)
+        if _ok(q_try):
+            spec.home_q = q_try.tolist()
+            return
 
 
 def generate_robot_layout(
@@ -59,146 +92,110 @@ def generate_robot_layout(
     workspace_center_z: float,
     topology_family: str,
     rng: np.random.Generator,
+    portals: Optional[List[PortalSpec]] = None,
+    wp_collider: Optional[WorkpieceCoalCollider] = None,
 ) -> Tuple[str, List[ManipulatorSpec]]:
     """
-    为场景生成 N 台异构 6 轴串联臂及无干涉、强重叠的空间工位布局。
+    围绕巨型封闭带孔工件生成 2~5 台粗壮实体异构 6R 机械臂布局。
 
-    参数：
-        num_robots: 机械臂数量（2~8）。
-        workspace_half_extents: 目标工件核心区半包络 (hx, hy, hz)（m）。
-        workspace_center_z: 目标工件中心高度（m）。
-        topology_family: 拓扑谱系（汽车谱系偏向双侧/混合产线，其他谱系全随机）。
-        rng: 随机数生成器。
-
-    返回：
-        (layout_type, robots_list)
+    保证：固定底座与工件零碰撞、底座之间无静态重叠，且每台臂朝向最近孔洞入口并能无碰待机。
     """
+    num_robots = int(np.clip(num_robots, 2, 5))
     hx, hy, hz = workspace_half_extents
     center = np.array([0.0, 0.0, workspace_center_z], dtype=np.float64)
 
     if topology_family == "automotive_biw":
         layout_type = str(
-            rng.choice(
-                ["bilateral_line", "ceiling_floor_mix", "asymmetric_cluster"],
-                p=[0.60, 0.25, 0.15],
-            )
+            rng.choice(["bilateral_line", "ceiling_floor_mix", "asymmetric_cluster"], p=[0.60, 0.25, 0.15])
         )
     else:
         layout_type = str(
-            rng.choice(
-                [
-                    "bilateral_line",
-                    "ring_surround",
-                    "asymmetric_cluster",
-                    "ceiling_floor_mix",
-                    "wall_tilted_mix",
-                ]
-            )
+            rng.choice(["bilateral_line", "ring_surround", "asymmetric_cluster", "ceiling_floor_mix"])
         )
 
     robots: List[ManipulatorSpec] = []
     placed_bases: List[np.ndarray] = []
-    min_base_sep = 0.62  # 任意两台底座最小间距（m）
+    min_base_sep = 0.85  # 粗壮底座间最小安全间距（杜绝静态底座干涉）
 
-    # 根据工作区尺寸自适应机械臂臂展区间，保证强工作空间重叠
-    diag_xy = float(np.hypot(hx, hy))
-    base_reach_low = float(np.clip(diag_xy * 0.95 + 0.55, 1.35, 1.95))
-    base_reach_high = float(np.clip(diag_xy * 1.25 + 0.85, 1.85, 2.55))
+    # 收集侧向孔洞中心用于微调站位，让机械臂更容易直对门窗/检修孔探入
+    side_portals = [
+        p for p in (portals or []) if abs(p.entry_normal[2]) < 0.75
+    ]
 
     for i in range(num_robots):
         placed = False
-        for attempt in range(80):
+        for attempt in range(90):
             mount_type = "floor"
+            standoff_xy = float(rng.uniform(0.55, 0.90))
+
             if layout_type == "bilateral_line":
                 side = -1.0 if (i % 2 == 0) else 1.0
                 idx_on_side = i // 2
                 n_on_side = (num_robots + (1 if side < 0 else 0)) // 2
-                if n_on_side <= 1:
-                    x = float(rng.uniform(-hx * 0.45, hx * 0.45))
+                # 若该侧存在侧向门窗/检修孔，优先将机械臂对准该侧孔洞区间站位（模拟真实白车身涂胶/焊装工位）
+                same_side_portals = [
+                    p for p in side_portals if p.entry_normal[1] * side > 0.5
+                ]
+                if same_side_portals and attempt < 35:
+                    sp = same_side_portals[idx_on_side % len(same_side_portals)]
+                    x = float(sp.center[0] + rng.uniform(-0.28, 0.28))
+                elif n_on_side <= 1:
+                    x = float(rng.uniform(-hx * 0.35, hx * 0.35))
                 else:
                     t = idx_on_side / max(1, n_on_side - 1)
-                    x = float(-hx * 0.85 + t * (1.70 * hx) + rng.uniform(-0.18, 0.18))
-                y = float(side * (hy + rng.uniform(0.55, 0.92)))
-                z = float(rng.uniform(0.0, 0.30))
-                if attempt > 30:
-                    y *= 1.05
+                    x = float(-hx * 0.62 + t * (1.24 * hx) + rng.uniform(-0.18, 0.18))
+                y = float(side * (hy + standoff_xy))
+                z = float(rng.uniform(0.0, 0.22))
 
             elif layout_type == "ring_surround":
-                base_angle = (2.0 * np.pi * i) / num_robots + float(rng.uniform(-0.28, 0.28))
-                rx = hx + float(rng.uniform(0.55, 0.95))
-                ry = hy + float(rng.uniform(0.55, 0.95))
-                x = float(rx * np.cos(base_angle))
-                y = float(ry * np.sin(base_angle))
-                z = float(rng.uniform(0.0, 0.35))
+                angle = (2.0 * np.pi * i) / num_robots + float(rng.uniform(-0.22, 0.22))
+                x = float((hx + standoff_xy) * np.cos(angle))
+                y = float((hy + standoff_xy) * np.sin(angle))
+                z = float(rng.uniform(0.0, 0.25))
 
             elif layout_type == "ceiling_floor_mix":
-                # 约 30%~45% 顶部龙门倒挂，其余地面立装
-                is_ceiling = (i % 3 == 2) or (num_robots == 2 and i == 1 and rng.random() < 0.5)
+                # 至多 1~2 台顶部高空龙门倒挂（悬在工件顶面以上 1.15~1.42m），其余地面立装
+                is_ceiling = (i == num_robots - 1) or (num_robots >= 5 and i == 2)
                 if is_ceiling:
                     mount_type = "ceiling"
                     angle = float(rng.uniform(0.0, 2.0 * np.pi))
-                    # 龙门倒挂臂挂在工件外侧上方（避免待机垂直插进工件正中央）
-                    r_xy = float(rng.uniform(max(0.55, min(hx, hy) * 0.65), max(hx, hy) + 0.55))
-                    x = float(r_xy * np.cos(angle))
-                    y = float(r_xy * np.sin(angle))
-                    z = float(workspace_center_z + hz + rng.uniform(1.08, 1.38))
+                    x = float(rng.uniform(-hx * 0.55, hx * 0.55))
+                    y = float(rng.choice([-1.0, 1.0]) * (hy * 0.65 + rng.uniform(0.20, 0.55)))
+                    z = float(workspace_center_z + hz + rng.uniform(1.15, 1.42))
                 else:
-                    mount_type = "floor"
-                    angle = (2.0 * np.pi * i) / max(1, num_robots) + float(rng.uniform(-0.35, 0.35))
-                    x = float((hx + rng.uniform(0.55, 0.95)) * np.cos(angle))
-                    y = float((hy + rng.uniform(0.55, 0.95)) * np.sin(angle))
-                    z = float(rng.uniform(0.0, 0.28))
-
-            elif layout_type == "wall_tilted_mix":
-                role = i % 3
-                angle = (2.0 * np.pi * i) / num_robots + float(rng.uniform(-0.30, 0.30))
-                if role == 1:
-                    mount_type = "wall"
-                    x = float((hx + rng.uniform(0.68, 1.05)) * np.cos(angle))
-                    y = float((hy + rng.uniform(0.68, 1.05)) * np.sin(angle))
-                    z = float(workspace_center_z + rng.uniform(-0.15, hz * 0.65))
-                elif role == 2:
-                    mount_type = "tilted"
-                    x = float((hx + rng.uniform(0.58, 0.95)) * np.cos(angle))
-                    y = float((hy + rng.uniform(0.58, 0.95)) * np.sin(angle))
-                    z = float(rng.uniform(0.15, 0.45))
-                else:
-                    mount_type = "floor"
-                    x = float((hx + rng.uniform(0.55, 0.92)) * np.cos(angle))
-                    y = float((hy + rng.uniform(0.55, 0.92)) * np.sin(angle))
-                    z = float(rng.uniform(0.0, 0.25))
-
+                    side = -1.0 if (i % 2 == 0) else 1.0
+                    x = float(rng.uniform(-hx * 0.68, hx * 0.68))
+                    y = float(side * (hy + standoff_xy))
+                    z = float(rng.uniform(0.0, 0.22))
             else:
-                # asymmetric_cluster
-                angle = float(rng.uniform(0.0, 2.0 * np.pi))
-                rx = hx + float(rng.uniform(0.52, 0.98))
-                ry = hy + float(rng.uniform(0.52, 0.98))
-                x = float(rx * np.cos(angle))
-                y = float(ry * np.sin(angle))
-                z = float(rng.uniform(0.0, 0.45))
-                mount_type = str(rng.choice(["floor", "tilted"], p=[0.75, 0.25]))
+                # asymmetric_cluster（优先靠近某个侧孔外侧）
+                if side_portals and attempt < 40:
+                    sp = side_portals[(i + attempt) % len(side_portals)]
+                    c_p = np.asarray(sp.center, dtype=np.float64)
+                    n_p = np.asarray(sp.entry_normal, dtype=np.float64)
+                    base_xy = c_p[:2] + n_p[:2] * float(rng.uniform(0.65, 1.05))
+                    x, y = float(base_xy[0]), float(base_xy[1])
+                    z = float(rng.uniform(0.0, 0.26))
+                    mount_type = "tilted" if (rng.random() < 0.25) else "floor"
+                else:
+                    angle = float(rng.uniform(0.0, 2.0 * np.pi))
+                    x = float((hx + standoff_xy) * np.cos(angle))
+                    y = float((hy + standoff_xy) * np.sin(angle))
+                    z = float(rng.uniform(0.0, 0.28))
 
             pos = np.array([x, y, z], dtype=np.float64)
 
-            # 1. 不得侵入工件核心区安全缓冲盒
-            in_core_xy = (abs(x) < hx + 0.34) and (abs(y) < hy + 0.34)
-            in_core_z = (z < workspace_center_z + hz + 0.45) and (z > workspace_center_z - hz - 0.35)
-            if mount_type != "ceiling" and in_core_xy and in_core_z:
-                continue
+            # 1. 不得侵入工件外扩缓冲盒
+            if mount_type != "ceiling":
+                if abs(x) < hx + 0.42 and abs(y) < hy + 0.42:
+                    continue
 
-            # 2. 底座之间保持安全距离
+            # 2. 底座之间严格无静态干涉
             if any(float(np.linalg.norm(pos - prev)) < min_base_sep for prev in placed_bases):
                 continue
 
-            # 计算距离工作区中心所需最小臂展，确保该机械臂能轻松覆盖核心区大半区域
-            dist_to_center = float(np.linalg.norm(pos - center))
-            reach_i = float(
-                np.clip(
-                    rng.uniform(max(base_reach_low, dist_to_center + 0.45), max(base_reach_high, dist_to_center + 0.85)),
-                    1.30,
-                    2.60,
-                )
-            )
+            # 3. 工业合理臂展（相对巨型工件占约 0.55~0.75 倍长）
+            reach_i = float(rng.uniform(1.78, 2.22))
             quat = _make_base_quat(mount_type, pos, center, rng)
             spec = generate_manipulator_spec(
                 robot_id=i,
@@ -208,28 +205,36 @@ def generate_robot_layout(
                 mount_type=mount_type,
                 target_reach=reach_i,
             )
+
+            # 若提供了真实主壳体碰撞体，立刻验证底座本身与工件保持 >= 0.10m 净空
+            if wp_collider is not None:
+                kin_tmp = RobotKinematics(spec)
+                base_cap = kin_tmp.fk_capsules_world(kin_tmp.home_q)[0]
+                if wp_collider.capsule_min_distance(base_cap[0], base_cap[1], base_cap[2]) < 0.10:
+                    continue
+                _calibrate_home_against_workpiece(spec, wp_collider, rng, min_clearance=0.08)
+                # 二次核验校准后的 home_q 确实安全
+                if wp_collider.robot_min_distance(kin_tmp.fk_capsules_world(np.asarray(spec.home_q))) < 0.06:
+                    continue
+
             robots.append(spec)
             placed_bases.append(pos)
             placed = True
             break
 
         if not placed:
-            # 兜底均匀环形放置，保证永不失败
             angle = (2.0 * np.pi * i) / num_robots
-            pos = np.array(
-                [(hx + 0.95) * np.cos(angle), (hy + 0.95) * np.sin(angle), 0.0],
-                dtype=np.float64,
-            )
+            pos = np.array([(hx + 0.88) * np.cos(angle), (hy + 0.88) * np.sin(angle), 0.0])
             quat = _make_base_quat("floor", pos, center, rng)
-            dist_to_center = float(np.linalg.norm(pos - center))
             spec = generate_manipulator_spec(
                 robot_id=i,
                 rng=rng,
                 base_position=pos.tolist(),
                 base_quaternion_xyzw=quat,
                 mount_type="floor",
-                target_reach=float(np.clip(dist_to_center + 0.70, 1.50, 2.55)),
+                target_reach=2.05,
             )
+            _calibrate_home_against_workpiece(spec, wp_collider, rng, min_clearance=0.06)
             robots.append(spec)
             placed_bases.append(pos)
 

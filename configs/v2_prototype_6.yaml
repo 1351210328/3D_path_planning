@@ -1,0 +1,35 @@
+# MP3D-Synth v2 里程碑一：6 场景全高难基准原型配置（三大拓扑家族各 2 个子类型）
+dataset_name: "mp3d_v2_prototype_6"
+output_dir: "datasets/mp3d_v2_prototype_6"
+base_seed: 20260410
+workers: 6
+max_retries_per_scene: 12
+
+path_step_m: 0.028
+traj_dt_s: 0.025
+coacd_threshold: 0.050
+coacd_max_hulls: 80
+sdf_grid_resolution: 60
+
+splits:
+  train: 6
+  val: 0
+  test: 0
+
+topology_families:
+  automotive_biw: 0.334
+  industrial_csg: 0.333
+  exotic_topology: 0.333
+
+# v2 取消 Easy/Medium/Hard 分级，统一采用 All-Hard 全高难标准
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [12, 18]
+    handoff_path_ratio: [0.22, 0.35]
+    free_space_path_ratio: [0.15, 0.28]
+    multi_mode_ratio: 0.30
+    clearance_m: [0.025, 0.055]
+    baffle_count: [3, 6]
+    max_interior_j123_span_rad: 0.72

@@ -41,11 +41,14 @@ GEMINI.md
 *.key
 *_key
 
-# 3. 服务器端专属隔离环境与缓存（仅留存服务器）
+# 3. 服务器端专属隔离环境、便携工具与缓存（仅留存服务器）
 .conda_env/
+.tools/
 .venv/
 venv/
 .cache/
+*.blend
+*.blend1
 __pycache__/
 *.py[cod]
 *$py.class
@@ -62,4 +65,3 @@ Thumbs.db
 *.swp
 *.swo
 *.log
-

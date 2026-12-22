@@ -90,9 +90,12 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
                     baffle_count_range=(int(dc["baffle_count"][0]), int(dc["baffle_count"][1])),
                     path_step_m=float(cfg_dict.get("path_step_m", 0.025)),
                     traj_dt_s=float(cfg_dict.get("traj_dt_s", 0.02)),
-                    coacd_threshold=float(cfg_dict.get("coacd_threshold", 0.06)),
-                    coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 48)),
-                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 72)),
+                    coacd_threshold=float(cfg_dict.get("coacd_threshold", 0.055)),
+                    coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 80)),
+                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 62)),
+                    max_interior_j123_span_rad=float(
+                        dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.72))
+                    ),
                     max_retries=int(cfg_dict.get("max_retries_per_scene", 12)),
                 )
             )

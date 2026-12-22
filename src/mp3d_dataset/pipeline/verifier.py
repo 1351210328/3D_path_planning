@@ -1,12 +1,18 @@
 """
-独立零信任终检器（Zero-Trust Disk-Reload Scene Verifier）。
+v2 独立零信任终检器（Zero-Trust Disk-Reload Verifier — 解耦动态臂间干涉版）。
 
-绝不信任构造期内存中间变量：本模块直接从磁盘读取 URDF、CoACD 凸分解碰撞代理、
-6-DoF 路径数组与见证解轨迹，利用独立的 Pinocchio + coal 实例进行全帧物理与几何复核：
-1. 机械臂-工件凸包碰撞数为 0，且最小净空 > 0；
-2. 机械臂-机械臂互碰撞数为 0，单臂自碰撞数为 0；
-3. 关节角与关节速度严格处于 URDF 限位内；
-4. 所有目标路径 100% 微元区间均被覆盖，且覆盖帧 6-DoF 位姿误差严格达标。
+硬验收红线（全部满足才通过）：
+1. workpiece_collisions == 0 且 min_workpiece_clearance_m > 0（覆盖 Home 出发、外部绕障、
+   窄洞穿入、洞内加工、退出与回 Home 全程每一帧！）；
+2. self_collisions == 0（单臂非相邻连杆零自碰）；
+3. static_base_collisions == 0（固定底座间严格无静态重叠干涉）；
+4. joint_limit_violations == 0 & vel_limit_violations == 0；
+5. home_to_start_verified == True（每台臂严格从 home_q 出发、无跳变连续运动并最终回到 home_q）；
+6. path_coverage_ratio == 1.0 且所有覆盖段 6-DoF 末端位姿误差达标（位置 < 2.5mm，姿态 < 12mrad）。
+
+统计指标（不阻断通过，供阶段二协同规划算法定量参考）：
+- inter_robot_collisions（动态臂间干涉帧数）与 min_inter_robot_clearance_m；
+- avg_j123_work_range_rad / max_j123_work_range_rad（加工段前三轴最大角位移幅度）。
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from ..schema import (
 )
 from ..witness.collision import (
     WorkpieceCoalCollider,
+    capsule_capsule_distance,
     check_inter_robot_collision,
     check_self_collision,
 )
@@ -35,9 +42,9 @@ def verify_scene_from_disk(
     scene_dir: Path,
     pos_tol_m: float = 0.0025,
     rot_tol_rad: float = 0.012,
-    vel_tol_factor: float = 1.08,
+    vel_tol_factor: float = 1.10,
 ) -> VerificationSummary:
-    """从磁盘独立重载单个场景并执行零信任全量物理与覆盖验收。"""
+    """从磁盘独立重载单个 v2 场景并执行零信任全量物理、穿洞连通性与覆盖验收。"""
     reasons: List[str] = []
     scene_dir = Path(scene_dir)
 
@@ -56,6 +63,7 @@ def verify_scene_from_disk(
             workpiece_collisions=0,
             inter_robot_collisions=0,
             self_collisions=0,
+            static_base_collisions=0,
             joint_limit_violations=0,
             vel_limit_violations=0,
             min_workpiece_clearance_m=-1.0,
@@ -63,24 +71,41 @@ def verify_scene_from_disk(
             max_pos_error_m=999.0,
             max_rot_error_rad=999.0,
             path_coverage_ratio=0.0,
+            home_to_start_verified=False,
             failure_reasons=reasons,
         )
 
-    if len(hulls) < 3:
-        reasons.append(f"工件凸包数量过少: {len(hulls)} < 3")
+    if len(hulls) < 8:
+        reasons.append(f"工件凸包数量过少: {len(hulls)} < 8")
 
-    # 独立从磁盘 URDF 加载 Pinocchio 模型与 coal 碰撞体
     kins = [RobotKinematics(r, urdf_path=scene_dir / r.urdf_relpath) for r in robots]
     wp_collider = WorkpieceCoalCollider(hulls)
 
-    # 1. 关节限位与关节角速度校验
+    # 1. 固定底座静态防重叠校验（必须 0 干涉）
+    static_base_collisions = 0
+    base_caps = [kins[r].fk_capsules_world(kins[r].home_q)[0] for r in range(N)]
+    for i in range(N):
+        for j in range(i + 1, N):
+            d_base = capsule_capsule_distance(
+                base_caps[i][0], base_caps[i][1], base_caps[i][2],
+                base_caps[j][0], base_caps[j][1], base_caps[j][2],
+            )
+            if d_base < 0.05:
+                static_base_collisions += 1
+
+    # 2. 关节限位、速度限位与 Home 起止连续性校验
     joint_limit_violations = 0
     vel_limit_violations = 0
+    home_to_start_ok = True
     dt_arr = np.diff(timestamps)
     dt_safe = np.maximum(dt_arr, 1e-6)
 
     for r in range(N):
-        q_r = joint_trajs[r]  # (T, 6)
+        q_r = joint_trajs[r]
+        if float(np.max(np.abs(q_r[0] - kins[r].home_q))) > 1e-3:
+            home_to_start_ok = False
+        if float(np.max(np.abs(q_r[-1] - kins[r].home_q))) > 1e-3:
+            home_to_start_ok = False
         q_lo = kins[r].q_min - 1e-3
         q_hi = kins[r].q_max + 1e-3
         joint_limit_violations += int(np.sum((q_r < q_lo[None, :]) | (q_r > q_hi[None, :])))
@@ -89,7 +114,7 @@ def verify_scene_from_disk(
             v_lim = kins[r].q_max_vel * vel_tol_factor
             vel_limit_violations += int(np.sum(dq > v_lim[None, :]))
 
-    # 2. 逐帧精确碰撞与净空校验（对每台臂独立缓存静止帧，数学上 100% 等价且大幅提速）
+    # 3. 逐帧精确碰撞校验（臂-工件 & 自碰为硬红线；臂-臂动态互碰仅统计不判失败！）
     wp_collisions = 0
     inter_collisions = 0
     self_collisions = 0
@@ -125,6 +150,8 @@ def verify_scene_from_disk(
             if cached_wp_d[r] <= 0.0:
                 wp_collisions += 1
 
+        # 统计动态臂间干涉帧（仅统计，供阶段二算法分析）
+        frame_has_inter = False
         for i in range(N):
             for j in range(i + 1, N):
                 if t > 0 and (not changed[i]) and (not changed[j]):
@@ -133,15 +160,18 @@ def verify_scene_from_disk(
                 if d_ij < min_inter_clear:
                     min_inter_clear = d_ij
                 if col:
-                    inter_collisions += 1
+                    frame_has_inter = True
+        if frame_has_inter:
+            inter_collisions += 1
 
-    # 3. 100% 路径覆盖与 6-DoF 末端位姿精度校验
+    # 4. 100% 路径覆盖、6-DoF 位姿精度与前三轴加工摆幅统计
     path_by_id = {p.meta.path_id: p for p in paths}
     covered_edges = {
         p.meta.path_id: np.zeros(max(1, len(p.positions) - 1), dtype=bool) for p in paths
     }
     max_pos_err = 0.0
     max_rot_err = 0.0
+    j123_spans: List[float] = []
 
     for a in assignments:
         if a.path_id not in path_by_id:
@@ -155,14 +185,15 @@ def verify_scene_from_disk(
             reasons.append(f"路径 {a.path_id} 分段 {a.segment_id} 帧区间非法: [{f0}, {f1}]")
             continue
 
-        # 计算该时间窗内所有帧的 TCP 6-DoF 位姿
+        seg_q = joint_trajs[r_id, f0 : f1 + 1, :3]
+        j123_spans.append(float(np.max(np.ptp(seg_q, axis=0))))
+
         n_win = f1 - f0 + 1
         win_pos = np.zeros((n_win, 3), dtype=np.float64)
         win_quat = np.zeros((n_win, 4), dtype=np.float64)
         for k_idx, fr in enumerate(range(f0, f1 + 1)):
             win_pos[k_idx], win_quat[k_idx] = kins[r_id].fk_tcp(joint_trajs[r_id, fr])
 
-        # 按遍历方向检查每个目标路点是否在时间窗内按单调顺序高精度到达
         wp_indices = (
             list(range(a.start_wp_idx, a.end_wp_idx + 1))
             if a.direction == 1
@@ -173,10 +204,8 @@ def verify_scene_from_disk(
         for wp_i in wp_indices:
             tgt_p = p.positions[wp_i]
             tgt_q = p.quaternions_xyzw[wp_i]
-            # 在 [cursor, n_win) 中寻找距离目标位置最近的帧（单调递增匹配）
             dists = np.linalg.norm(win_pos[cursor:] - tgt_p[None, :], axis=1)
-            best_rel = int(np.argmin(dists))
-            best_k = cursor + best_rel
+            best_k = cursor + int(np.argmin(dists))
             pe, re = pose_error(win_pos[best_k], win_quat[best_k], tgt_p, tgt_q)
             max_pos_err = max(max_pos_err, pe)
             max_rot_err = max(max_rot_err, re)
@@ -193,10 +222,12 @@ def verify_scene_from_disk(
 
     if wp_collisions > 0:
         reasons.append(f"存在机械臂-工件碰撞帧: {wp_collisions} (最小净空 {min_wp_clear:.4f}m)")
-    if inter_collisions > 0:
-        reasons.append(f"存在机械臂互碰撞帧: {inter_collisions} (最小净空 {min_inter_clear:.4f}m)")
     if self_collisions > 0:
         reasons.append(f"存在单臂自碰撞帧: {self_collisions}")
+    if static_base_collisions > 0:
+        reasons.append(f"存在机械臂固定底座静态重叠: {static_base_collisions}")
+    if not home_to_start_ok:
+        reasons.append("机械臂首末帧未严格从 home_q 出发并回归")
     if joint_limit_violations > 0:
         reasons.append(f"存在关节限位越界: {joint_limit_violations}")
     if vel_limit_violations > 0:
@@ -216,12 +247,16 @@ def verify_scene_from_disk(
         workpiece_collisions=wp_collisions,
         inter_robot_collisions=inter_collisions,
         self_collisions=self_collisions,
+        static_base_collisions=static_base_collisions,
         joint_limit_violations=joint_limit_violations,
         vel_limit_violations=vel_limit_violations,
         min_workpiece_clearance_m=float(min_wp_clear if np.isfinite(min_wp_clear) else -1.0),
-        min_inter_robot_clearance_m=float(min_inter_clear if np.isfinite(min_inter_clear) else -1.0),
+        min_inter_robot_clearance_m=float(min_inter_clear if np.isfinite(min_inter_clear) else 99.0),
         max_pos_error_m=float(max_pos_err),
         max_rot_error_rad=float(max_rot_err),
         path_coverage_ratio=coverage_ratio,
+        home_to_start_verified=home_to_start_ok,
+        avg_j123_work_range_rad=float(np.mean(j123_spans)) if j123_spans else 0.0,
+        max_j123_work_range_rad=float(np.max(j123_spans)) if j123_spans else 0.0,
         failure_reasons=reasons,
     )

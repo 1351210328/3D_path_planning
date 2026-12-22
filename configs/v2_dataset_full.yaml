@@ -1,0 +1,36 @@
+# MP3D-Synth v2 正式全量高难虚拟数据集配置（500 场景：Train 400 / Val 50 / Test 50）
+dataset_name: "mp3d_v2"
+output_dir: "datasets/mp3d_v2"
+base_seed: 20260501
+workers: 72
+max_retries_per_scene: 12
+
+path_step_m: 0.028
+traj_dt_s: 0.025
+coacd_threshold: 0.050
+coacd_max_hulls: 80
+sdf_grid_resolution: 60
+
+splits:
+  train: 400
+  val: 50
+  test: 50
+
+# 三大复杂封闭多腔拓扑家族（均匀覆盖全部 12 种子类型）
+topology_families:
+  automotive_biw: 0.35
+  industrial_csg: 0.30
+  exotic_topology: 0.35
+
+# v2 取消难度分级，全部 500 个场景均采用 All-Hard 紧致钻洞全高难标准
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [2, 5]
+    num_paths: [12, 22]
+    handoff_path_ratio: [0.22, 0.38]
+    free_space_path_ratio: [0.15, 0.30]
+    multi_mode_ratio: 0.30
+    clearance_m: [0.025, 0.060]
+    baffle_count: [3, 7]
+    max_interior_j123_span_rad: 0.72

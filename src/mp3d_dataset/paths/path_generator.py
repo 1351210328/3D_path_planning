@@ -1,22 +1,23 @@
 """
-6-DoF 目标加工路径生成器（6-DoF Bidirectional Splittable Target Path Generator）。
+v2 深腔穿洞 6-DoF 目标加工路径生成器（Portal-Guided Deep-Cavity 6-DoF Path Generator）。
 
-生成三类按弧长均匀重采样、姿态采用平行移动标架（Parallel Transport Frame）与 SLERP
-平滑构造的完整 6-DoF 位姿目标路径：
-1. surface_seam: 沿虚拟引导面/棱边外侧工艺离缝（Standoff）分布的加工路径；
-2. free_space_curve: 位于公共可达自由空间或空腔内的 3D B 样条路径；
-3. long_handoff_seam: 跨度覆盖多台机械臂工作空间边界的长路径，用于显式构造换臂分段协同任务。
+依托真实封闭带孔主壳体的 PortalSpec 列表，生成三类紧贴真实工业高难任务的 6-DoF 目标路径：
+1. portal_interior_seam（核心高难，~52%）：真正位于封闭腔室内部、需要机械臂穿过紧致孔洞探入加工的
+   6-DoF 曲线（控制单段长度与姿态变化以适配低前三轴摆幅加工）；
+2. portal_rim_seam（~23%）：紧贴门窗洞/圆孔边缘内侧或外侧绕行的涂胶/滚边/焊缝轨迹；
+3. cross_portal_handoff_seam（~25%）：跨越不同孔洞或巨型车体长跨度的协同长路径，支持两台以上机械臂分段接力。
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.spatial.transform import Rotation
 
-from ..schema import ManipulatorSpec, TargetPath, TargetPathMeta
+from ..schema import ManipulatorSpec, PortalSpec, TargetPath, TargetPathMeta
+from ..witness.collision import WorkpieceCoalCollider
 from .guide_manifolds import GuideWorkspace
 
 
@@ -25,14 +26,14 @@ def _resample_curve_by_arclength(
     raw_normals: np.ndarray,
     step_m: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """将三维折线与对应目标法向按弧长等间距平滑重采样。"""
+    """按弧长等间距平滑重采样曲线与目标工具指向。"""
     diffs = np.diff(raw_pts, axis=0)
     seg_lens = np.linalg.norm(diffs, axis=1)
     keep = np.concatenate([[True], seg_lens > 1e-6])
     pts = raw_pts[keep]
     norms = raw_normals[keep]
     if len(pts) < 2:
-        raise ValueError("原始曲线退化为单点")
+        raise ValueError("退化曲线")
 
     arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
     total_len = float(arc[-1])
@@ -40,17 +41,13 @@ def _resample_curve_by_arclength(
     s_new = np.linspace(0.0, total_len, n_samples)
 
     if len(pts) >= 4:
-        cs_p = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")
-        cs_n = CubicSpline(arc, norms, axis=0, bc_type="not-a-knot")
-        p_new = cs_p(s_new)
-        n_new = cs_n(s_new)
+        p_new = CubicSpline(arc, pts, axis=0, bc_type="not-a-knot")(s_new)
+        n_new = CubicSpline(arc, norms, axis=0, bc_type="not-a-knot")(s_new)
     else:
         p_new = np.column_stack([np.interp(s_new, arc, pts[:, d]) for d in range(3)])
         n_new = np.column_stack([np.interp(s_new, arc, norms[:, d]) for d in range(3)])
 
-    # 重新精确计算重采样后曲线弧长，并单位化法向
-    n_len = np.linalg.norm(n_new, axis=1, keepdims=True)
-    n_new = n_new / np.maximum(n_len, 1e-8)
+    n_new = n_new / np.maximum(np.linalg.norm(n_new, axis=1, keepdims=True), 1e-8)
     arc_exact = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p_new, axis=0), axis=1))])
     return p_new, n_new, arc_exact
 
@@ -60,23 +57,15 @@ def _build_smooth_quaternions(
     tool_z_dirs: np.ndarray,
     roll_offset_rad: float = 0.0,
 ) -> np.ndarray:
-    """
-    基于路径切向与工具主轴方向（TCP +Z）构造无符号跳变的平滑 6-DoF 单位四元数序列。
-
-    约定：TCP +Z 对齐 tool_z_dirs（表面路径时指向内法向，即指向待加工表面），
-    TCP +X 尽量对齐路径切向在垂直于 +Z 平面上的投影，并通过相邻帧连续性消除四元数双重覆盖翻转。
-    """
+    """用平行移动标架与连续性约束构造无跳变的 6-DoF 单位四元数序列 [qx, qy, qz, qw]。"""
     L = len(positions)
     tangents = np.gradient(positions, axis=0)
-    t_norm = np.linalg.norm(tangents, axis=1, keepdims=True)
-    tangents = tangents / np.maximum(t_norm, 1e-8)
+    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-8)
 
     quats = np.zeros((L, 4), dtype=np.float64)
     prev_x: np.ndarray | None = None
-
     for i in range(L):
         z_ax = tool_z_dirs[i] / max(1e-8, float(np.linalg.norm(tool_z_dirs[i])))
-        # 将切向投影到垂直于 z_ax 的平面，保证正交且平滑
         t_proj = tangents[i] - float(np.dot(tangents[i], z_ax)) * z_ax
         if float(np.linalg.norm(t_proj)) < 1e-4:
             ref = prev_x if prev_x is not None else np.array([1.0, 0.0, 0.0])
@@ -101,157 +90,162 @@ def _build_smooth_quaternions(
         elif i == 0 and q[3] < 0.0:
             q = -q
         quats[i] = q
-
     return quats
 
 
-def _sample_surface_seam_raw(
+def _points_clear_of_workpiece(
+    pts: np.ndarray,
+    wp_collider: Optional[WorkpieceCoalCollider],
+    min_dist: float = 0.032,
+) -> bool:
+    """确认路径 TCP 采样点本身处于工件离缝自由空间中（不埋入实心壁面内）。"""
+    if wp_collider is None:
+        return True
+    for pt in pts[:: max(1, len(pts) // 8)]:
+        if wp_collider.capsule_min_distance(pt, pt + np.array([0.0, 0.0, 1e-4]), 0.005) < min_dist:
+            return False
+    return True
+
+
+def _sample_portal_interior_raw(
+    portal: PortalSpec,
+    rng: np.random.Generator,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    在指定孔洞 portal 通达的封闭腔室内部生成一条 6-DoF 加工路径。
+
+    路径深入腔内 0.16~0.58m，长度适中（0.16~0.38m），专门匹配“前臂穿过窄洞悬停稳住、
+    主要靠后三轴手腕 + 小幅前三轴完成加工”的 RCM 运动特征。
+    """
+    c = np.asarray(portal.center, dtype=np.float64)
+    n_out = np.asarray(portal.entry_normal, dtype=np.float64)  # 指向外部
+    n_in = -n_out  # 指向腔内
+    tu = np.asarray(portal.tangent_u, dtype=np.float64)
+    tv = np.asarray(portal.tangent_v, dtype=np.float64)
+    bmin = np.asarray(portal.cavity_bbox_min, dtype=np.float64)
+    bmax = np.asarray(portal.cavity_bbox_max, dtype=np.float64)
+
+    # 路径真正深入封闭腔室内部 0.22~0.65m（既实现“深腔钻洞”高难形态，又契合 2m 级工业臂最佳伸展作业区）
+    max_d = min(0.65, max(0.28, portal.cavity_depth * 0.62))
+    depth_start = float(rng.uniform(0.22, max_d))
+    # 在孔洞投影偏置范围内采样局部腔内工作中心（使粗壮前臂有充足钻洞对准空间）
+    u_off = float(rng.uniform(-0.30, 0.30) * portal.width)
+    v_off = float(rng.uniform(-0.30, 0.30) * portal.height)
+    p_mid = c + depth_start * n_in + u_off * tu + v_off * tv
+    p_mid = np.clip(p_mid, bmin + 0.06, bmax - 0.06)
+
+    # 生成腔内光滑 RCM 曲线（0.16~0.34m，自然匹配洞口枢轴低前三轴摆幅加工！）
+    seg_len = float(rng.uniform(0.16, 0.34))
+    ang = float(rng.uniform(0.0, np.pi))
+    dir_in_plane = np.cos(ang) * tu + np.sin(ang) * tv
+    depth_slope = float(rng.uniform(-0.18, 0.20))
+    curve_dir = dir_in_plane + depth_slope * n_in
+    curve_dir /= max(1e-6, float(np.linalg.norm(curve_dir)))
+    ortho = np.cross(curve_dir, n_in)
+    if float(np.linalg.norm(ortho)) < 1e-4:
+        ortho = tu
+    else:
+        ortho /= np.linalg.norm(ortho)
+
+    u = np.linspace(-0.5, 0.5, 4)
+    arch = float(rng.uniform(-0.035, 0.035))
+    pts = p_mid[None, :] + (seg_len * u)[:, None] * curve_dir[None, :] + (arch * np.cos(np.pi * u))[:, None] * ortho[None, :]
+    pts = np.clip(pts, bmin + 0.05, bmax - 0.05)
+
+    # RCM 射线定向：工具 +Z 轴从孔洞外侧枢轴（Remote Center of Motion）顺直指向每个洞内路点！
+    # 这让手腕位于孔洞附近微转即可完成 6-DoF 加工，物理上大幅压缩前三轴（J1/J2/J3）扫掠幅度！
+    rcm_pivot = c + float(rng.uniform(0.22, 0.40)) * n_out
+    rays = pts - rcm_pivot[None, :]
+    rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-6)
+    # 叠加轻微工艺倾角模拟真实涂胶/点焊喷嘴姿态
+    tilt = float(rng.uniform(-0.22, 0.22)) * tu + float(rng.uniform(-0.22, 0.22)) * tv
+    norms = rays + tilt[None, :]
+    norms /= np.maximum(np.linalg.norm(norms, axis=1, keepdims=True), 1e-6)
+    return pts, norms
+
+
+def _sample_portal_rim_raw(
+    portal: PortalSpec,
+    rng: np.random.Generator,
+    standoff_m: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """沿着孔洞（门框/窗框/圆孔）周缘外侧或内缘离缝生成涂胶/滚边/打磨轨迹。"""
+    c = np.asarray(portal.center, dtype=np.float64)
+    n_out = np.asarray(portal.entry_normal, dtype=np.float64)
+    tu = np.asarray(portal.tangent_u, dtype=np.float64)
+    tv = np.asarray(portal.tangent_v, dtype=np.float64)
+
+    hw = max(0.14, 0.5 * portal.width - 0.04)
+    hh = max(0.14, 0.5 * portal.height - 0.04)
+    offset_n = float(rng.uniform(0.03, 0.08))  # 略靠洞口外侧离缝处
+
+    if portal.shape == "circle":
+        a0 = float(rng.uniform(0.0, 2.0 * np.pi))
+        span = float(rng.uniform(np.deg2rad(65.0), np.deg2rad(155.0)))
+        angs = np.linspace(a0, a0 + span, 6)
+        r = min(hw, hh)
+        pts = np.array(
+            [c + (0.5 * portal.wall_thickness + standoff_m) * n_out + r * np.cos(a) * tu + r * np.sin(a) * tv for a in angs]
+        )
+        # 工具指向圆孔边缘壁面（沿 -n_out + 微向边缘倾角）
+        norms = np.array([-n_out + 0.25 * (np.cos(a) * tu + np.sin(a) * tv) for a in angs])
+    else:
+        # 矩形门/窗框沿单边或 L 型拐角走胶条
+        edge = int(rng.integers(0, 4))
+        u = np.linspace(-0.78, 0.78, 5)
+        if edge == 0:
+            pts = np.array([c + (0.5 * portal.wall_thickness + standoff_m) * n_out + (s * hw) * tu + hh * tv for s in u])
+            norms = np.tile(-n_out + 0.22 * tv, (5, 1))
+        elif edge == 1:
+            pts = np.array([c + (0.5 * portal.wall_thickness + standoff_m) * n_out + (s * hw) * tu - hh * tv for s in u])
+            norms = np.tile(-n_out - 0.22 * tv, (5, 1))
+        elif edge == 2:
+            pts = np.array([c + (0.5 * portal.wall_thickness + standoff_m) * n_out + hw * tu + (s * hh) * tv for s in u])
+            norms = np.tile(-n_out + 0.22 * tu, (5, 1))
+        else:
+            pts = np.array([c + (0.5 * portal.wall_thickness + standoff_m) * n_out - hw * tu + (s * hh) * tv for s in u])
+            norms = np.tile(-n_out - 0.22 * tu, (5, 1))
+        _ = offset_n
+
+    norms /= np.maximum(np.linalg.norm(norms, axis=1, keepdims=True), 1e-6)
+    return pts, norms
+
+
+def _sample_cross_handoff_raw(
     guide: GuideWorkspace,
     rng: np.random.Generator,
     standoff_m: float,
-    is_long_handoff: bool,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """在虚拟引导壳体的某个侧壁/顶盖/底框/棱边外侧离缝处采样一条光滑加工曲线与内法向。"""
+    """生成跨越巨型工件外轮廓/顶框/侧围的长距离协同路径（0.9~1.75m，强制考验换臂分段接力）。"""
     hx, hy, hz = guide.half_extents
     cz = guide.center_z
+    pattern = str(rng.choice(["long_side_seam", "long_roof_arch", "long_top_rail"]))
+    n_ctrl = 6
+    u = np.linspace(0.0, 1.0, n_ctrl)
 
-    if is_long_handoff:
-        # 跨臂展长路径：横跨整个 X 或 Y 方向，或沿车顶/侧围/U 型门框跨越两台以上机械臂工作区
-        pattern = str(rng.choice(["long_x_side", "long_y_arch", "long_roof_rail", "long_diagonal_shell"]))
-        n_ctrl = 6
-        u = np.linspace(0.0, 1.0, n_ctrl)
-        if pattern == "long_x_side":
-            side = float(rng.choice([-1.0, 1.0]))
-            span = float(rng.uniform(0.75, 1.05))
-            xs = np.linspace(-hx * span, hx * span, n_ctrl)
-            ys = np.full(n_ctrl, side * (hy + standoff_m)) + rng.uniform(-0.06, 0.06, n_ctrl)
-            z_base = cz + float(rng.uniform(-hz * 0.45, hz * 0.55))
-            zs = z_base + float(rng.uniform(0.08, 0.22)) * np.sin(np.pi * u + rng.uniform(-0.4, 0.4))
-            # 工具 +Z 指向工件内部（-side * Y 方向叠加小幅俯仰）
-            normals = np.tile(np.array([0.0, -side, -0.25]), (n_ctrl, 1))
-        elif pattern == "long_y_arch":
-            # 横跨左右两侧的拱形路径（极佳的双侧换臂分段场景！）
-            x_base = float(rng.uniform(-hx * 0.65, hx * 0.65))
-            xs = x_base + float(rng.uniform(-0.14, 0.14)) * np.sin(np.pi * u)
-            ys = np.linspace(-(hy + standoff_m), hy + standoff_m, n_ctrl)
-            zs = cz + hz * 0.45 + (hz * 0.55 + standoff_m) * np.sin(np.pi * u)
-            normals = np.column_stack([
-                np.zeros(n_ctrl),
-                -0.65 * np.cos(np.pi * u),
-                -0.85 * np.sin(np.pi * u) - 0.15,
-            ])
-        elif pattern == "long_roof_rail":
-            side = float(rng.choice([-1.0, 1.0]))
-            xs = np.linspace(-hx * 0.88, hx * 0.88, n_ctrl)
-            ys = side * (hy * rng.uniform(0.55, 0.88)) + 0.08 * np.sin(2.0 * np.pi * u)
-            zs = cz + hz + standoff_m + 0.06 * np.sin(np.pi * u)
-            normals = np.tile(np.array([0.0, -0.35 * side, -0.94]), (n_ctrl, 1))
-        else:
-            # 沿引导壳体斜对角缠绕跨越
-            angle0 = float(rng.uniform(0.0, 2.0 * np.pi))
-            angles = np.linspace(angle0, angle0 + float(rng.uniform(1.5, 2.3)), n_ctrl)
-            xs = (hx + standoff_m) * 0.92 * np.cos(angles)
-            ys = (hy + standoff_m) * 0.92 * np.sin(angles)
-            zs = cz + np.linspace(-hz * 0.55, hz * 0.65, n_ctrl)
-            normals = np.column_stack([-np.cos(angles), -np.sin(angles), np.full(n_ctrl, -0.20)])
+    if pattern == "long_side_seam":
+        side = float(rng.choice([-1.0, 1.0]))
+        xs = np.linspace(-hx * 0.56, hx * 0.56, n_ctrl)
+        ys = np.full(n_ctrl, side * (hy + standoff_m + 0.05))
+        zs = cz + float(rng.uniform(-hz * 0.22, hz * 0.32)) + 0.10 * np.sin(np.pi * u)
+        normals = np.tile(np.array([0.0, -side, -0.22]), (n_ctrl, 1))
+    elif pattern == "long_roof_arch":
+        x_p = float(rng.uniform(-hx * 0.38, hx * 0.38))
+        xs = np.full(n_ctrl, x_p) + 0.06 * np.sin(np.pi * u)
+        ys = np.linspace(-(hy + standoff_m + 0.04), hy + standoff_m + 0.04, n_ctrl)
+        zs = cz + hz * 0.48 + (hz * 0.58 + standoff_m) * np.sin(np.pi * u)
+        normals = np.column_stack([np.zeros(n_ctrl), -0.60 * np.cos(np.pi * u), -0.85 * np.sin(np.pi * u) - 0.18])
     else:
-        # 常规表面离缝路径（分布在顶面、左右侧壁、前后端面或内部腔壁边缘）
-        face = str(rng.choice(["side_pos_y", "side_neg_y", "top", "front_back", "inner_cavity"]))
-        n_ctrl = 4
-        seg_len = float(rng.uniform(0.18, 0.58))
-        u = np.linspace(-0.5, 0.5, n_ctrl)
-
-        if face in ("side_pos_y", "side_neg_y"):
-            side = 1.0 if face == "side_pos_y" else -1.0
-            cx = float(rng.uniform(-hx * 0.78, hx * 0.78))
-            cz_p = cz + float(rng.uniform(-hz * 0.60, hz * 0.68))
-            theta = float(rng.uniform(0.0, np.pi))
-            xs = cx + seg_len * u * np.cos(theta)
-            zs = cz_p + seg_len * u * np.sin(theta) + float(rng.uniform(-0.05, 0.05)) * (1.0 - 4.0 * u * u)
-            ys = np.full(n_ctrl, side * (hy + standoff_m)) + rng.uniform(-0.03, 0.03, n_ctrl)
-            tilt_z = float(rng.uniform(-0.45, 0.20))
-            normals = np.tile(np.array([float(rng.uniform(-0.2, 0.2)), -side, tilt_z]), (n_ctrl, 1))
-        elif face == "top":
-            cx = float(rng.uniform(-hx * 0.75, hx * 0.75))
-            cy = float(rng.uniform(-hy * 0.75, hy * 0.75))
-            theta = float(rng.uniform(0.0, np.pi))
-            xs = cx + seg_len * u * np.cos(theta)
-            ys = cy + seg_len * u * np.sin(theta)
-            zs = np.full(n_ctrl, cz + hz + standoff_m) + float(rng.uniform(-0.04, 0.06)) * np.cos(np.pi * u)
-            normals = np.tile(
-                np.array([float(rng.uniform(-0.25, 0.25)), float(rng.uniform(-0.25, 0.25)), -1.0]),
-                (n_ctrl, 1),
-            )
-        elif face == "front_back":
-            end_sign = float(rng.choice([-1.0, 1.0]))
-            cy = float(rng.uniform(-hy * 0.72, hy * 0.72))
-            cz_p = cz + float(rng.uniform(-hz * 0.50, hz * 0.62))
-            theta = float(rng.uniform(0.0, np.pi))
-            ys = cy + seg_len * u * np.cos(theta)
-            zs = cz_p + seg_len * u * np.sin(theta)
-            xs = np.full(n_ctrl, end_sign * (hx + standoff_m)) + rng.uniform(-0.03, 0.03, n_ctrl)
-            normals = np.tile(np.array([-end_sign, float(rng.uniform(-0.25, 0.25)), -0.25]), (n_ctrl, 1))
-        else:
-            # inner_cavity: 伸入引导壳内部腔室的路径（模拟白车身车厢内部/空腔作业）
-            cx = float(rng.uniform(-hx * 0.55, hx * 0.55))
-            cy = float(rng.uniform(-hy * 0.50, hy * 0.50))
-            cz_p = cz + float(rng.uniform(-hz * 0.35, hz * 0.45))
-            d = rng.normal(size=3)
-            d /= max(1e-6, float(np.linalg.norm(d)))
-            xs = cx + seg_len * u * d[0]
-            ys = cy + seg_len * u * d[1]
-            zs = cz_p + seg_len * u * d[2]
-            # 指向内部地板或侧壁方向
-            n_dir = np.array([float(rng.uniform(-0.3, 0.3)), float(rng.uniform(-0.5, 0.5)), -0.85])
-            normals = np.tile(n_dir, (n_ctrl, 1))
+        side = float(rng.choice([-1.0, 1.0]))
+        xs = np.linspace(-hx * 0.55, hx * 0.55, n_ctrl)
+        ys = np.full(n_ctrl, side * (hy * 0.62))
+        zs = np.full(n_ctrl, cz + hz + standoff_m + 0.05) + 0.04 * np.sin(np.pi * u)
+        normals = np.tile(np.array([0.0, -0.25 * side, -0.96]), (n_ctrl, 1))
 
     pts = np.column_stack([xs, ys, zs])
-    # 保证路径不低于地面安全高度 0.20m
-    pts[:, 2] = np.maximum(pts[:, 2], 0.20)
+    pts[:, 2] = np.maximum(pts[:, 2], 0.28)
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-6)
     return pts, normals
-
-
-def _sample_free_space_curve_raw(
-    guide: GuideWorkspace,
-    rng: np.random.Generator,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """在工件周围与空腔内的 3D 自由空间生成一条光滑 B 样条曲线及平滑变化姿态方向。"""
-    hx, hy, hz = guide.half_extents
-    cz = guide.center_z
-    n_ctrl = 4
-    seg_len = float(rng.uniform(0.22, 0.65))
-
-    p_center = np.array(
-        [
-            float(rng.uniform(-hx * 0.95, hx * 0.95)),
-            float(rng.uniform(-hy * 0.95, hy * 0.95)),
-            float(max(0.26, cz + rng.uniform(-hz * 0.55, hz * 0.95))),
-        ],
-        dtype=np.float64,
-    )
-    axis1 = rng.normal(size=3)
-    axis1 /= max(1e-6, float(np.linalg.norm(axis1)))
-    axis2 = rng.normal(size=3)
-    axis2 -= float(np.dot(axis2, axis1)) * axis1
-    axis2 /= max(1e-6, float(np.linalg.norm(axis2)))
-
-    u = np.linspace(-0.5, 0.5, n_ctrl)
-    bend = float(rng.uniform(0.05, 0.18))
-    pts = (
-        p_center[None, :]
-        + (seg_len * u)[:, None] * axis1[None, :]
-        + (bend * np.cos(np.pi * u))[:, None] * axis2[None, :]
-    )
-    pts[:, 2] = np.maximum(pts[:, 2], 0.22)
-
-    # 工具 +Z 方向沿曲线平缓摆动（偏向指向核心区内部，利于多臂自然伸入）
-    to_center = np.array([0.0, 0.0, cz]) - pts
-    to_center[:, 2] -= 0.25
-    norms = to_center / np.maximum(np.linalg.norm(to_center, axis=1, keepdims=True), 1e-6)
-    jitter = rng.uniform(-0.22, 0.22, size=(1, 3))
-    norms = norms + jitter
-    norms /= np.maximum(np.linalg.norm(norms, axis=1, keepdims=True), 1e-6)
-    return pts, norms
 
 
 def generate_candidate_paths(
@@ -263,58 +257,103 @@ def generate_candidate_paths(
     multi_mode_ratio: float,
     step_m: float,
     rng: np.random.Generator,
-    oversample_factor: float = 1.6,
+    oversample_factor: float = 2.8,
+    portals: Optional[List[PortalSpec]] = None,
+    wp_collider: Optional[WorkpieceCoalCollider] = None,
 ) -> List[TargetPath]:
     """
-    批量生成候选 6-DoF 目标路径池（含表面离缝、自由空间与跨臂展长路径）。
+    面向封闭多腔带窄洞工件生成高难 6-DoF 目标加工路径池。
 
-    生成数量略多于 target_num_paths，以便在见证解求解阶段剔除极端不可达候选后，
-    仍能稳定保留足额且高质量的目标路径。
+    优先把 ~52% 的候选路径生成在真实孔洞深入的封闭腔室内部（portal_interior_seam），
+    ~23% 沿门窗孔洞边缘生成（portal_rim_seam），~25% 为跨臂展换臂分段长路径。
     """
+    _ = free_space_ratio
     base_positions = np.array([r.base_position for r in robots], dtype=np.float64)
-    total_candidates = max(target_num_paths + 6, int(np.ceil(target_num_paths * oversample_factor)))
+    total_candidates = max(target_num_paths + 10, int(np.ceil(target_num_paths * oversample_factor)))
 
-    n_handoff = max(1, int(round(total_candidates * handoff_ratio)))
-    n_free = max(1, int(round(total_candidates * free_space_ratio)))
-    n_surface = max(1, total_candidates - n_handoff - n_free)
+    has_portals = bool(portals and len(portals) > 0)
+    # 精准筛选至少被一台机械臂“正面朝向且臂展可及”的活跃孔洞，避免向侧墙背后或垂直背向的孔洞浪费配额
+    active_portals: List[PortalSpec] = []
+    if has_portals and portals is not None:
+        for p in portals:
+            pc = np.asarray(p.center, dtype=np.float64)
+            pn = np.asarray(p.entry_normal, dtype=np.float64)
+            for r in robots:
+                bp = np.asarray(r.base_position, dtype=np.float64)
+                to_b = bp - pc
+                dist_b = float(np.linalg.norm(to_b))
+                if dist_b < 0.35 or dist_b > r.approx_reach * 0.88:
+                    continue
+                if abs(pn[2]) >= 0.70:
+                    # 顶部天窗：吊装臂直达，或水平距离在 1.45m 内的地面高臂可探入
+                    if r.mount_type == "ceiling" or float(np.linalg.norm(to_b[:2])) <= 1.45:
+                        active_portals.append(p)
+                        break
+                else:
+                    # 侧向/斜向孔洞：机械臂底座位于洞口正面约 ±65° 锥角内，才能顺直穿洞
+                    cos_ang = float(np.dot(to_b / dist_b, pn))
+                    if cos_ang >= 0.42:
+                        active_portals.append(p)
+                        break
+        if not active_portals:
+            active_portals = list(portals)
 
-    plan_types = (
-        ["long_handoff_seam"] * n_handoff
-        + ["free_space_curve"] * n_free
-        + ["surface_seam"] * n_surface
-    )
+    if has_portals:
+        n_handoff = max(2, int(round(total_candidates * handoff_ratio)))
+        n_rim = max(2, int(round(total_candidates * 0.23)))
+        n_interior = max(4, total_candidates - n_handoff - n_rim)
+        plan_types = (
+            ["portal_interior_seam"] * n_interior
+            + ["portal_rim_seam"] * n_rim
+            + ["cross_portal_handoff_seam"] * n_handoff
+        )
+    else:
+        plan_types = ["cross_portal_handoff_seam"] * total_candidates
+
     rng.shuffle(plan_types)
-
     paths: List[TargetPath] = []
     next_id = 0
+    portal_cursor = 0
 
     for ptype in plan_types:
-        for _ in range(15):
+        for _ in range(18):
             try:
-                if ptype == "free_space_curve":
-                    standoff = 0.0
-                    raw_pts, raw_norms = _sample_free_space_curve_raw(guide, rng)
-                elif ptype == "long_handoff_seam":
-                    standoff = float(rng.uniform(0.025, 0.065))
-                    raw_pts, raw_norms = _sample_surface_seam_raw(guide, rng, standoff, is_long_handoff=True)
+                portal_id = -1
+                is_interior = False
+                if ptype == "portal_interior_seam" and has_portals:
+                    portal = active_portals[portal_cursor % len(active_portals)]
+                    portal_cursor += 1
+                    standoff = float(rng.uniform(0.030, 0.060))
+                    raw_pts, raw_norms = _sample_portal_interior_raw(portal, rng)
+                    portal_id = portal.portal_id
+                    is_interior = True
+                elif ptype == "portal_rim_seam" and has_portals:
+                    portal = active_portals[portal_cursor % len(active_portals)]
+                    portal_cursor += 1
+                    standoff = float(rng.uniform(0.035, 0.070))
+                    raw_pts, raw_norms = _sample_portal_rim_raw(portal, rng, standoff)
+                    portal_id = portal.portal_id
+                    is_interior = False
                 else:
-                    standoff = float(rng.uniform(0.025, 0.070))
-                    raw_pts, raw_norms = _sample_surface_seam_raw(guide, rng, standoff, is_long_handoff=False)
+                    standoff = float(rng.uniform(0.035, 0.070))
+                    raw_pts, raw_norms = _sample_cross_handoff_raw(guide, rng, standoff)
 
-                # 确保曲线各点距离任意机械臂底座足够远（>= 0.36m）
-                dists_to_bases = np.linalg.norm(
-                    raw_pts[:, None, :] - base_positions[None, :, :], axis=2
-                )
-                if float(np.min(dists_to_bases)) < 0.36:
+                # 确保曲线不接近机械臂固定底座且 TCP 本身不在实心壁面内部
+                dists_to_bases = np.linalg.norm(raw_pts[:, None, :] - base_positions[None, :, :], axis=2)
+                if float(np.min(dists_to_bases)) < 0.42:
+                    continue
+                if not _points_clear_of_workpiece(raw_pts, wp_collider, min_dist=0.030):
                     continue
 
                 pts, norms, arc = _resample_curve_by_arclength(raw_pts, raw_norms, step_m=step_m)
-                if float(arc[-1]) < 0.10:
+                if float(arc[-1]) < 0.12:
+                    continue
+                if not _points_clear_of_workpiece(pts, wp_collider, min_dist=0.028):
                     continue
 
                 roll_off = float(rng.uniform(-np.pi, np.pi))
                 quats = _build_smooth_quaternions(pts, norms, roll_offset_rad=roll_off)
-                rmode = "multi_mode" if (rng.random() < multi_mode_ratio) else "narrow_mode"
+                rmode = "narrow_portal" if is_interior else ("multi_mode" if rng.random() < multi_mode_ratio else "narrow_portal")
                 meta = TargetPathMeta(
                     path_id=next_id,
                     path_type=ptype,
@@ -322,7 +361,9 @@ def generate_candidate_paths(
                     num_waypoints=len(pts),
                     total_length_m=float(arc[-1]),
                     standoff_m=float(standoff),
-                    max_feed_speed_mps=float(rng.uniform(0.18, 0.42)),
+                    max_feed_speed_mps=float(rng.uniform(0.16, 0.36)),
+                    portal_id=portal_id,
+                    is_interior=is_interior,
                     bidirectional=True,
                     splittable=True,
                 )

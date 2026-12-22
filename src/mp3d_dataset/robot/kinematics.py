@@ -1,12 +1,12 @@
 """
-基于 Pinocchio 的高速运动学正解（FK）与多分支 6-DoF 逆运动学（IK）求解器。
+基于 Pinocchio 的高速运动学正解（FK）与 RCM 前三轴抑制（Min-J123）6-DoF 逆运动学求解器。
 
-核心能力：
-1. 直接从 ManipulatorSpec 内存构建（或从磁盘 URDF 加载）Pinocchio 运动学模型；
-2. 微秒级 6-DoF FK（返回 TCP 位置 + 单位四元数 + 各碰撞胶囊体世界系端点）；
-3. 带关节限位投影的阻尼最小二乘（Damped Least Squares, DLS）6-DoF IK；
-4. 多构型象限种子枚举，发现同一 6-DoF 位姿下的多种无自碰分支；
-5. 连续路径热启动跟踪，精确提取任意机械臂能够连续覆盖的路径区间。
+v2 核心升级：
+1. solve_ik_weighted_min_j123: 加权阻尼最小二乘（Weighted DLS-IK），对前三轴（J1/J2/J3）施加
+   高倍权重惩罚与锚点正则化拉力，优先调动后三轴手腕与极小幅肘部联动完成洞内加工；
+2. solve_ik_portal_aligned: 在真实主壳体碰撞约束下枚举多分支 IK，优先选择前臂轴线最顺直对准
+   孔洞法向、且洞壁净空余量最充裕的穿洞构型；
+3. track_continuous_intervals: 支持真实工件碰撞过滤与 Min-J123 模式，同步统计每段前三轴角位移幅度。
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from .urdf_builder import build_urdf_string
 
 
 def pose_to_se3(position: np.ndarray, quat_xyzw: np.ndarray) -> pin.SE3:
-    """将位置与 [qx, qy, qz, qw] 四元数转换为 Pinocchio SE3 变换矩阵。"""
+    """将位置与 [qx, qy, qz, qw] 四元数转换为 Pinocchio SE3。"""
     q = np.asarray(quat_xyzw, dtype=np.float64)
     q = q / max(1e-12, float(np.linalg.norm(q)))
     rot = Rotation.from_quat(q).as_matrix()
@@ -58,15 +58,17 @@ def pose_error(
 
 
 class RobotKinematics:
-    """单台异构 6R 机械臂的 Pinocchio 运动学与多分支 6-DoF IK 封装。"""
+    """单台异构 6R 工业机械臂的 Pinocchio 运动学与 Min-J123 6-DoF IK 封装。"""
+
+    # 前三轴温和抑制权重（粗调阶段优先引导后三轴手腕转动，精调阶段自动切换纯 6-DoF 牛顿收敛）
+    MIN_J123_INV_WEIGHTS = np.array([0.45, 0.45, 0.55, 1.0, 1.15, 1.25], dtype=np.float64)
 
     def __init__(self, spec: ManipulatorSpec, urdf_path: Optional[Path] = None) -> None:
         self.spec = spec
         if urdf_path is not None and urdf_path.exists():
             self.model = pin.buildModelFromUrdf(str(urdf_path))
         else:
-            urdf_xml = build_urdf_string(spec)
-            self.model = pin.buildModelFromXML(urdf_xml)
+            self.model = pin.buildModelFromXML(build_urdf_string(spec))
         self.data = self.model.createData()
         self.tcp_frame_id = self.model.getFrameId("tcp_frame")
         self.q_min = np.asarray(spec.joint_lower_limits, dtype=np.float64)
@@ -75,7 +77,6 @@ class RobotKinematics:
         self.q_max_acc = np.asarray(spec.joint_max_acc, dtype=np.float64)
         self.home_q = np.asarray(spec.home_q, dtype=np.float64)
 
-        # 缓存每个胶囊体所属的 Pinocchio Frame ID，用于极速世界系端点计算
         self.capsules_local: List[LinkGeomSpec] = get_link_capsules_local(spec)
         frame_name_map = {
             0: "base_link",
@@ -103,11 +104,7 @@ class RobotKinematics:
         return se3_to_pose(self.data.oMf[self.tcp_frame_id])
 
     def fk_capsules_world(self, q: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray, float, int]]:
-        """
-        计算所有碰撞胶囊体在世界坐标系中的端点与半径。
-
-        返回列表元素：(p0_world, p1_world, radius, parent_joint_idx)
-        """
+        """计算全部碰撞胶囊体在世界坐标系中的端点、半径与所属关节索引。"""
         q_arr = np.asarray(q, dtype=np.float64)
         pin.forwardKinematics(self.model, self.data, q_arr)
         pin.updateFramePlacements(self.model, self.data)
@@ -116,10 +113,19 @@ class RobotKinematics:
             M = self.data.oMf[fid]
             R = M.rotation
             t = M.translation
-            p0_w = R @ self._cap_p0[idx] + t
-            p1_w = R @ self._cap_p1[idx] + t
-            out.append((p0_w, p1_w, self._cap_r[idx], self.capsules_local[idx].parent_joint_idx))
+            out.append((R @ self._cap_p0[idx] + t, R @ self._cap_p1[idx] + t, self._cap_r[idx], self.capsules_local[idx].parent_joint_idx))
         return out
+
+    def forearm_direction_world(self, q: np.ndarray) -> np.ndarray:
+        """提取前臂主轴（link_4 胶囊体方向）在世界系下的单位方向向量，用于评估穿洞对齐度。"""
+        caps = self.fk_capsules_world(q)
+        for p0, p1, _, jid in caps:
+            if jid == 4:
+                v = p1 - p0
+                n = float(np.linalg.norm(v))
+                if n > 1e-6:
+                    return v / n
+        return np.array([1.0, 0.0, 0.0])
 
     def solve_ik(
         self,
@@ -130,11 +136,13 @@ class RobotKinematics:
         pos_tol: float = 1e-4,
         rot_tol: float = 1e-3,
         damp: float = 1e-3,
+        min_j123: bool = False,
+        q_anchor: Optional[np.ndarray] = None,
     ) -> Tuple[bool, np.ndarray, float, float]:
         """
-        单初值 6-DoF 阻尼最小二乘（Damped Least Squares）逆运动学求解。
+        6-DoF 阻尼最小二乘逆运动学求解（支持 RCM 前三轴幅度抑制模式 min_j123）。
 
-        返回：(success, q_sol, pos_err_m, rot_err_rad)
+        当 min_j123=True 时，使用加权伪逆优先由后三轴手腕承担姿态调整，大幅压缩前三轴摆动。
         """
         oMdes = pose_to_se3(target_pos, target_quat_xyzw)
         q = (
@@ -143,13 +151,15 @@ class RobotKinematics:
             else np.clip(np.asarray(q_init, dtype=np.float64), self.q_min, self.q_max)
         )
         I6 = np.eye(6, dtype=np.float64)
+        ones6 = np.ones(6, dtype=np.float64)
+        _ = q_anchor
 
         for _ in range(max_iters):
             pin.forwardKinematics(self.model, self.data, q)
             pin.updateFramePlacement(self.model, self.data, self.tcp_frame_id)
             oMcur = self.data.oMf[self.tcp_frame_id]
             dMi = oMcur.actInv(oMdes)
-            err = pin.log6(dMi).vector  # [v_err(3), w_err(3)]
+            err = pin.log6(dMi).vector
             p_err = float(np.linalg.norm(err[:3]))
             r_err = float(np.linalg.norm(err[3:]))
             if p_err < pos_tol and r_err < rot_tol:
@@ -158,36 +168,37 @@ class RobotKinematics:
             J = pin.computeFrameJacobian(
                 self.model, self.data, q, self.tcp_frame_id, pin.ReferenceFrame.LOCAL
             )
-            # 自适应阻尼：距离目标较远时增大阻尼防奇异发散
-            lam = damp + 0.08 * min(1.0, p_err + 0.3 * r_err)
-            JJt = J @ J.T + (lam * lam) * I6
-            dq = J.T @ np.linalg.solve(JJt, err)
+            lam = damp + 0.05 * min(1.0, p_err + 0.3 * r_err)
+            # 粗收敛段引导腕部优先响应；进入 6mm 精调域后切回无偏 6-DoF DLS 确保高速精确收敛
+            w_inv = self.MIN_J123_INV_WEIGHTS if (min_j123 and (p_err > 0.006 or r_err > 0.05)) else ones6
+            JW = J * w_inv[None, :]
+            A = JW @ J.T + (lam * lam) * I6
+            dq = (w_inv[:, None] * J.T) @ np.linalg.solve(A, err)
 
-            # 限制单步最大关节变化量提升收敛稳定性
             max_step = float(np.max(np.abs(dq)))
-            if max_step > 0.45:
-                dq *= 0.45 / max_step
+            cap_step = 0.35 if min_j123 else 0.45
+            if max_step > cap_step:
+                dq *= cap_step / max_step
 
             q = np.clip(q + dq, self.q_min, self.q_max)
 
-        # 最终复核误差
         pos_f, quat_f = self.fk_tcp(q)
         p_err, r_err = pose_error(pos_f, quat_f, target_pos, target_quat_xyzw)
         ok = (p_err < pos_tol * 5.0) and (r_err < rot_tol * 5.0)
         return ok, q, p_err, r_err
 
     def _heuristic_seeds(self, target_pos: np.ndarray, rng: np.random.Generator, n_extra: int = 8) -> List[np.ndarray]:
-        """根据目标点在底座坐标系下的方位角构造多象限构型种子（覆盖肩/肘/腕翻转分支）。"""
+        """构造覆盖肩/肘/腕多象限的启发式种子列表。"""
         base_pos = np.asarray(self.spec.base_position, dtype=np.float64)
         base_R = Rotation.from_quat(self.spec.base_quaternion_xyzw).as_matrix()
         p_local = base_R.T @ (target_pos - base_pos)
         yaw = float(np.arctan2(p_local[1], p_local[0]))
 
         seeds: List[np.ndarray] = [
-            np.clip(np.array([yaw, 0.20, 0.45, 0.0, 0.40, 0.0]), self.q_min, self.q_max),
-            np.clip(np.array([yaw, 0.65, -0.85, 0.0, 0.40, 0.0]), self.q_min, self.q_max),
-            np.clip(np.array([yaw, -0.35, 0.95, np.pi * 0.85, -0.55, 0.0]), self.q_min, self.q_max),
-            np.clip(np.array([yaw, 0.45, 0.25, -np.pi * 0.85, -0.45, 0.0]), self.q_min, self.q_max),
+            np.clip(np.array([yaw, 0.25, 0.35, 0.0, 0.35, 0.0]), self.q_min, self.q_max),
+            np.clip(np.array([yaw, 0.65, -0.75, 0.0, 0.35, 0.0]), self.q_min, self.q_max),
+            np.clip(np.array([yaw, -0.25, 0.85, np.pi * 0.85, -0.50, 0.0]), self.q_min, self.q_max),
+            np.clip(np.array([yaw, 0.45, 0.15, -np.pi * 0.85, -0.45, 0.0]), self.q_min, self.q_max),
             np.zeros(6, dtype=np.float64),
             self.home_q.copy(),
         ]
@@ -198,9 +209,8 @@ class RobotKinematics:
             )
         for k in range(n_extra):
             q_rand = rng.uniform(self.q_min * 0.82, self.q_max * 0.82)
-            # 前半随机种子偏向目标方位角，后半完全全局采样覆盖大偏置腕构型
             if k < n_extra // 2:
-                q_rand[0] = float(np.clip(yaw + rng.uniform(-1.0, 1.0), self.q_min[0], self.q_max[0]))
+                q_rand[0] = float(np.clip(yaw + rng.uniform(-0.9, 0.9), self.q_min[0], self.q_max[0]))
             seeds.append(q_rand)
         return seeds
 
@@ -211,22 +221,25 @@ class RobotKinematics:
         rng: np.random.Generator,
         self_collision_fn: Optional[Callable[[np.ndarray], bool]] = None,
         max_branches: int = 3,
-        branch_sep_rad: float = 0.50,
+        branch_sep_rad: float = 0.45,
+        portal_entry_dir: Optional[np.ndarray] = None,
+        clearance_score_fn: Optional[Callable[[np.ndarray], float]] = None,
     ) -> List[np.ndarray]:
         """
-        枚举同一 6-DoF 目标位姿下的多个不同无自碰构型分支。
+        枚举同一 6-DoF 位姿下的多个无碰撞构型分支，并按穿洞前臂对齐度与洞壁净空优劣排序。
 
         参数：
-            self_collision_fn: 返回 True 表示发生自碰撞（无效），False 表示无自碰撞。
+            self_collision_fn: 返回 True 表示非法（自碰或撞工件），False 表示合法。
+            portal_entry_dir: 期望入洞方向单位向量（-entry_normal），优先选前臂最顺直穿洞的构型。
         """
         base_pos = np.asarray(self.spec.base_position, dtype=np.float64)
-        if float(np.linalg.norm(target_pos - base_pos)) > self.spec.approx_reach + 0.18:
+        if float(np.linalg.norm(target_pos - base_pos)) > self.spec.approx_reach + 0.16:
             return []
 
         solutions: List[np.ndarray] = []
-        for seed in self._heuristic_seeds(target_pos, rng, n_extra=8):
+        for seed in self._heuristic_seeds(target_pos, rng, n_extra=6):
             ok, q_sol, _, _ = self.solve_ik(
-                target_pos, target_quat_xyzw, q_init=seed, max_iters=50, pos_tol=2e-4, rot_tol=2e-3
+                target_pos, target_quat_xyzw, q_init=seed, max_iters=38, pos_tol=2e-4, rot_tol=2e-3
             )
             if not ok:
                 continue
@@ -234,9 +247,22 @@ class RobotKinematics:
                 continue
             if all(float(np.linalg.norm(q_sol - prev)) > branch_sep_rad for prev in solutions):
                 solutions.append(q_sol)
-                if len(solutions) >= max_branches:
+                if len(solutions) >= max_branches + 1:
                     break
-        return solutions
+
+        if len(solutions) > 1 and (portal_entry_dir is not None or clearance_score_fn is not None):
+            def _rank_key(q_s: np.ndarray) -> float:
+                score = 0.0
+                if portal_entry_dir is not None:
+                    align = float(np.dot(self.forearm_direction_world(q_s), portal_entry_dir))
+                    score += align * 2.0
+                if clearance_score_fn is not None:
+                    score += float(clearance_score_fn(q_s)) * 4.0
+                return -score
+
+            solutions.sort(key=_rank_key)
+
+        return solutions[:max_branches]
 
     def track_continuous_intervals(
         self,
@@ -244,13 +270,18 @@ class RobotKinematics:
         quaternions_xyzw: np.ndarray,
         rng: np.random.Generator,
         self_collision_fn: Optional[Callable[[np.ndarray], bool]] = None,
-        max_joint_jump_rad: float = 0.42,
+        max_joint_jump_rad: float = 0.38,
         min_segment_wps: int = 3,
+        min_j123: bool = False,
+        max_j123_span_rad: Optional[float] = None,
+        portal_entry_dir: Optional[np.ndarray] = None,
+        clearance_score_fn: Optional[Callable[[np.ndarray], float]] = None,
     ) -> List[Tuple[int, int, np.ndarray]]:
         """
-        沿一条 6-DoF 目标路径提取本机械臂能够连续无自碰跟踪的所有有效区间。
+        沿 6-DoF 目标路径提取无自碰且无工件碰的连续区间；支持 RCM 前三轴幅度约束。
 
-        返回列表元素：(start_idx, end_idx, q_traj_segment)，其中 q_traj_segment.shape == (end_idx - start_idx + 1, 6)。
+        当 min_j123=True 时，采用加权 IK 尽量将加工姿态变化分配给后三轴手腕；
+        若同时指定 max_j123_span_rad，则一旦段内前三轴累计摆幅超限即截断，确保低扫掠体积！
         """
         L = len(positions)
         if L < 2:
@@ -261,11 +292,10 @@ class RobotKinematics:
         if float(np.min(dists)) > self.spec.approx_reach + 0.12:
             return []
 
-        # 优先从中点、起点、终点启动双向热跟踪，若已获 2 个全覆盖分支则提前结束
         anchor_indices = [L // 2, 0, L - 1]
-        if L >= 16:
+        if L >= 14:
             anchor_indices.extend([L // 4, (3 * L) // 4])
-        seen_anchors = []
+        seen_anchors: List[int] = []
         for a in anchor_indices:
             if a not in seen_anchors:
                 seen_anchors.append(a)
@@ -285,16 +315,21 @@ class RobotKinematics:
                 rng=rng,
                 self_collision_fn=self_collision_fn,
                 max_branches=2,
+                portal_entry_dir=portal_entry_dir,
+                clearance_score_fn=clearance_score_fn,
             )
             for q_anchor in branches:
                 dup = False
                 for s_i, e_i, q_seg in seen_signatures:
                     if s_i <= anchor <= e_i:
-                        if float(np.linalg.norm(q_seg[anchor - s_i] - q_anchor)) < 0.35:
+                        if float(np.linalg.norm(q_seg[anchor - s_i] - q_anchor)) < 0.32:
                             dup = True
                             break
                 if dup:
                     continue
+
+                j123_lo = q_anchor[:3].copy()
+                j123_hi = q_anchor[:3].copy()
 
                 fwd_qs: List[np.ndarray] = [q_anchor]
                 q_prev = q_anchor
@@ -303,16 +338,25 @@ class RobotKinematics:
                         positions[k],
                         quaternions_xyzw[k],
                         q_init=q_prev,
-                        max_iters=22,
+                        max_iters=26,
                         pos_tol=3e-4,
                         rot_tol=3e-3,
+                        min_j123=min_j123,
+                        q_anchor=q_anchor,
                     )
                     if not ok:
                         break
                     if float(np.max(np.abs(q_k - q_prev))) > max_joint_jump_rad:
                         break
+                    if min_j123 and float(np.max(np.abs(q_k[:3] - q_prev[:3]))) > 0.18:
+                        break
+                    new_lo = np.minimum(j123_lo, q_k[:3])
+                    new_hi = np.maximum(j123_hi, q_k[:3])
+                    if max_j123_span_rad is not None and float(np.max(new_hi - new_lo)) > max_j123_span_rad:
+                        break
                     if self_collision_fn is not None and self_collision_fn(q_k):
                         break
+                    j123_lo, j123_hi = new_lo, new_hi
                     fwd_qs.append(q_k)
                     q_prev = q_k
 
@@ -323,16 +367,25 @@ class RobotKinematics:
                         positions[k],
                         quaternions_xyzw[k],
                         q_init=q_prev,
-                        max_iters=22,
+                        max_iters=26,
                         pos_tol=3e-4,
                         rot_tol=3e-3,
+                        min_j123=min_j123,
+                        q_anchor=q_anchor,
                     )
                     if not ok:
                         break
                     if float(np.max(np.abs(q_k - q_prev))) > max_joint_jump_rad:
                         break
+                    if min_j123 and float(np.max(np.abs(q_k[:3] - q_prev[:3]))) > 0.18:
+                        break
+                    new_lo = np.minimum(j123_lo, q_k[:3])
+                    new_hi = np.maximum(j123_hi, q_k[:3])
+                    if max_j123_span_rad is not None and float(np.max(new_hi - new_lo)) > max_j123_span_rad:
+                        break
                     if self_collision_fn is not None and self_collision_fn(q_k):
                         break
+                    j123_lo, j123_hi = new_lo, new_hi
                     bwd_qs.append(q_k)
                     q_prev = q_k
 
@@ -346,5 +399,11 @@ class RobotKinematics:
                     if start_idx == 0 and end_idx == L - 1:
                         full_count += 1
 
-        best_intervals.sort(key=lambda item: (item[1] - item[0]), reverse=True)
+        # 优先选择覆盖更长、且前三轴运动幅度更小的区间
+        def _interval_sort(item: Tuple[int, int, np.ndarray]) -> Tuple[int, float]:
+            s_i, e_i, q_seg = item
+            j123_span = float(np.max(np.ptp(q_seg[:, :3], axis=0)))
+            return (-(e_i - s_i), j123_span)
+
+        best_intervals.sort(key=_interval_sort)
         return best_intervals
