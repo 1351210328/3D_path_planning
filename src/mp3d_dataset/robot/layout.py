@@ -110,7 +110,7 @@ def generate_robot_layout(
         )
     else:
         layout_type = str(
-            rng.choice(["bilateral_line", "ring_surround", "asymmetric_cluster", "ceiling_floor_mix"])
+            rng.choice(["bilateral_line", "asymmetric_cluster", "ceiling_floor_mix", "ring_surround"], p=[0.50, 0.22, 0.18, 0.10])
         )
 
     robots: List[ManipulatorSpec] = []
@@ -126,7 +126,8 @@ def generate_robot_layout(
         placed = False
         for attempt in range(90):
             mount_type = "floor"
-            standoff_xy = float(rng.uniform(0.55, 0.90))
+            # 距工件侧面 0.66~0.86m 站位（配合紧致大臂 a2≈0.72m，使肘部稳居窗洞中心高度外侧 25~45cm，长前臂笔直跨窗！）
+            standoff_xy = float(rng.uniform(0.66, 0.86))
 
             if layout_type == "bilateral_line":
                 side = -1.0 if (i % 2 == 0) else 1.0
@@ -145,16 +146,25 @@ def generate_robot_layout(
                     t = idx_on_side / max(1, n_on_side - 1)
                     x = float(-hx * 0.62 + t * (1.24 * hx) + rng.uniform(-0.18, 0.18))
                 y = float(side * (hy + standoff_xy))
-                z = float(rng.uniform(0.0, 0.22))
+                z = 0.0
 
             elif layout_type == "ring_surround":
-                angle = (2.0 * np.pi * i) / num_robots + float(rng.uniform(-0.22, 0.22))
-                x = float((hx + standoff_xy) * np.cos(angle))
-                y = float((hy + standoff_xy) * np.sin(angle))
-                z = float(rng.uniform(0.0, 0.25))
+                # 环绕布局优先将各机械臂对准不同侧/端向孔洞外侧（避免站在两洞间的实心壁柱前白白斜绕！）
+                if side_portals and attempt < 45:
+                    sp = side_portals[(i + (attempt // len(side_portals))) % len(side_portals)]
+                    c_p = np.asarray(sp.center, dtype=np.float64)
+                    n_p = np.asarray(sp.entry_normal, dtype=np.float64)
+                    t_u = np.asarray(sp.tangent_u, dtype=np.float64)
+                    base_xy = c_p[:2] + n_p[:2] * float(rng.uniform(0.68, 0.88)) + t_u[:2] * float(rng.uniform(-0.22, 0.22))
+                    x, y = float(base_xy[0]), float(base_xy[1])
+                else:
+                    angle = (2.0 * np.pi * i) / num_robots + float(rng.uniform(-0.22, 0.22))
+                    x = float((hx + standoff_xy) * np.cos(angle))
+                    y = float((hy + standoff_xy) * np.sin(angle))
+                z = 0.0
 
             elif layout_type == "ceiling_floor_mix":
-                # 至多 1~2 台顶部高空龙门倒挂（悬在工件顶面以上 1.15~1.42m），其余地面立装
+                # 至多 1~2 台顶部高空龙门倒挂（悬在工件顶面以上 1.15~1.42m），其余地面立装（增高基座已内置于 base_height）
                 is_ceiling = (i == num_robots - 1) or (num_robots >= 5 and i == 2)
                 if is_ceiling:
                     mount_type = "ceiling"
@@ -164,38 +174,43 @@ def generate_robot_layout(
                     z = float(workspace_center_z + hz + rng.uniform(1.15, 1.42))
                 else:
                     side = -1.0 if (i % 2 == 0) else 1.0
-                    x = float(rng.uniform(-hx * 0.68, hx * 0.68))
+                    same_side_p = [p for p in side_portals if p.entry_normal[1] * side > 0.5]
+                    if same_side_p and attempt < 35:
+                        sp = same_side_p[(i // 2) % len(same_side_p)]
+                        x = float(sp.center[0] + rng.uniform(-0.24, 0.24))
+                    else:
+                        x = float(rng.uniform(-hx * 0.68, hx * 0.68))
                     y = float(side * (hy + standoff_xy))
-                    z = float(rng.uniform(0.0, 0.22))
+                    z = 0.0
             else:
                 # asymmetric_cluster（优先靠近某个侧孔外侧）
                 if side_portals and attempt < 40:
                     sp = side_portals[(i + attempt) % len(side_portals)]
                     c_p = np.asarray(sp.center, dtype=np.float64)
                     n_p = np.asarray(sp.entry_normal, dtype=np.float64)
-                    base_xy = c_p[:2] + n_p[:2] * float(rng.uniform(0.65, 1.05))
+                    base_xy = c_p[:2] + n_p[:2] * float(rng.uniform(0.66, 0.88))
                     x, y = float(base_xy[0]), float(base_xy[1])
-                    z = float(rng.uniform(0.0, 0.26))
-                    mount_type = "tilted" if (rng.random() < 0.25) else "floor"
+                    mount_type = "tilted" if (rng.random() < 0.18) else "floor"
+                    z = float(rng.uniform(0.14, 0.28)) if mount_type == "tilted" else 0.0
                 else:
                     angle = float(rng.uniform(0.0, 2.0 * np.pi))
                     x = float((hx + standoff_xy) * np.cos(angle))
                     y = float((hy + standoff_xy) * np.sin(angle))
-                    z = float(rng.uniform(0.0, 0.28))
+                    z = 0.0
 
             pos = np.array([x, y, z], dtype=np.float64)
 
-            # 1. 不得侵入工件外扩缓冲盒
+            # 1. 不得侵入工件外扩缓冲盒（保证大臂与肘部留在洞口外侧，仅长前臂穿洞！）
             if mount_type != "ceiling":
-                if abs(x) < hx + 0.42 and abs(y) < hy + 0.42:
+                if abs(x) < hx + 0.54 and abs(y) < hy + 0.54:
                     continue
 
             # 2. 底座之间严格无静态干涉
             if any(float(np.linalg.norm(pos - prev)) < min_base_sep for prev in placed_bases):
                 continue
 
-            # 3. 工业合理臂展（相对巨型工件占约 0.55~0.75 倍长）
-            reach_i = float(rng.uniform(1.78, 2.22))
+            # 3. 参照真实汽车涂装 ABB IRB 5500 / Fanuc P-250iB 标定工业臂展（2.52~2.82m，肘齐窗心、长前臂跨全舱！）
+            reach_i = float(rng.uniform(2.52, 2.82))
             quat = _make_base_quat(mount_type, pos, center, rng)
             spec = generate_manipulator_spec(
                 robot_id=i,
@@ -223,8 +238,14 @@ def generate_robot_layout(
             break
 
         if not placed:
-            angle = (2.0 * np.pi * i) / num_robots
-            pos = np.array([(hx + 0.88) * np.cos(angle), (hy + 0.88) * np.sin(angle), 0.0])
+            # 兜底安全环绕位：严格避开全部已放置底座（>= min_base_sep）并确保底座与工件无碰！
+            pos = np.array([hx + 0.92, (1.0 if i % 2 == 0 else -1.0) * (hy + 0.92), 0.0])
+            for k_ang in range(24):
+                angle = (2.0 * np.pi * (i + 0.5 * k_ang)) / max(num_robots, 4)
+                cand_p = np.array([(hx + 0.88) * np.cos(angle), (hy + 0.88) * np.sin(angle), 0.0])
+                if all(float(np.linalg.norm(cand_p - prev)) >= min_base_sep for prev in placed_bases):
+                    pos = cand_p
+                    break
             quat = _make_base_quat("floor", pos, center, rng)
             spec = generate_manipulator_spec(
                 robot_id=i,
@@ -232,7 +253,7 @@ def generate_robot_layout(
                 base_position=pos.tolist(),
                 base_quaternion_xyzw=quat,
                 mount_type="floor",
-                target_reach=2.05,
+                target_reach=2.65,
             )
             _calibrate_home_against_workpiece(spec, wp_collider, rng, min_clearance=0.06)
             robots.append(spec)

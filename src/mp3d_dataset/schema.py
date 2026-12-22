@@ -1,11 +1,14 @@
 """
-数据集核心数据结构与序列化契约（MP3D-Synth v2 Core Data Schema）。
+数据集核心数据结构与序列化契约（MP3D-Synth v3 Core Data Schema）。
 
 统一约定：
 - 全局右手笛卡尔坐标系，+Z 竖直向上，长度米（m），角度弧度（rad），时间秒（s）；
 - 所有单位四元数统一采用 [qx, qy, qz, qw]（标量在后）顺序；
-- v2 全高难标准：2~5 台粗壮实体异构 6R 臂、2.6~3.8m 封闭多腔带紧致窄洞工件、
-  严守臂-工件零碰撞与静态底座无干涉，保留并量化多机动态臂间干涉供阶段二算法求解。
+- v3 全高难贴面深角标准：
+  - 2~5 台粗壮实体异构固定底座 6R 机械臂；
+  - 2.6~3.8m 巨型封闭厚壁多腔带紧致窄洞工件（严格杜绝不规则大开口，相邻洞净壁距 >= 0.30m）；
+  - 五类贴面 6-DoF 目标路径（~27% 对侧跨窗深角 / ~33% 深腔隐蔽折角极窄窗 / ~18% 腔内跨洞换臂长缝 / ~12% 外凹槽深角 / ~10% 常规易达简单路径）；
+  - 严守臂-工件零碰撞、单臂零自碰、静态底座无重叠与全程 Home 连通，刻意保留并量化动态臂间冲突度供阶段二算法求解。
 """
 
 from __future__ import annotations
@@ -21,25 +24,45 @@ import numpy as np
 @dataclass
 class PortalSpec:
     """
-    工件封闭壳体上的规整贯通孔洞定义（Portal / Narrow Opening Specification）。
+    工件封闭壳体上的规整紧致贯通孔洞定义（Tight Portal Specification）。
 
-    记录孔洞中心、指向壳体外部的法向（入洞方向为 -entry_normal）、规则口径与内腔深度，
-    用于引导深腔路径生成、机械臂穿洞对准与孔洞收口边框强化。
+    记录孔洞中心、指向壳体外部的单位法向（入洞方向为 -entry_normal）、口径宽高、
+    壁厚喉深与所连通的局部内腔包围盒。
     """
 
     portal_id: int
     name: str
-    shape: str  # "rect" | "circle" | "arch"
+    shape: str  # "rect" | "circle"
     center: List[float]  # 洞口中心世界坐标 [x, y, z]（m）
-    entry_normal: List[float]  # 指向工件外部的单位法向（m）
+    entry_normal: List[float]  # 指向工件外部的单位法向
     tangent_u: List[float]  # 洞口平面主切向（宽度方向）
     tangent_v: List[float]  # 洞口平面副切向（高度方向）
     width: float  # 洞口宽度或直径（m）
     height: float  # 洞口高度或直径（m）
-    wall_thickness: float  # 洞壁厚度（m）
+    wall_thickness: float  # 洞壁与喉颈厚度（m）
     cavity_depth: float  # 沿 -entry_normal 方向的内腔可用深度（m）
-    cavity_bbox_min: List[float]  # 该洞口通达的局部内腔包围盒下界
-    cavity_bbox_max: List[float]  # 该洞口通达的局部内腔包围盒上界
+    cavity_bbox_min: List[float]
+    cavity_bbox_max: List[float]
+
+
+@dataclass
+class InteriorCornerZone:
+    """
+    工件真实物理二面角/折角焊缝锚定区（用于生成贴面深角与 L 型拐角路径）。
+
+    由壳体生成器沿真实的顶梁-立柱、尾门内框、门槛-侧壁、隔框-腹板交界线显式注册。
+    """
+
+    name: str
+    p0: List[float]  # 折角交线起点 [x, y, z]
+    p1: List[float]  # 折角交线终点 [x, y, z]
+    bisector_in: List[float]  # 指向自由空域的二面角平分线单位向量（工艺离缝偏移方向）
+    wall_normal_a: List[float]  # 壁面 A 指向自由空域的单位法向
+    wall_normal_b: List[float]  # 壁面 B 指向自由空域的单位法向
+    corner_side: List[float]  # 该角落所贴近的外壁朝向（指向外部，用于识别对侧跨窗！）
+    is_interior: bool = True
+    prefer_cross_body: bool = True
+    l_bend_point: Optional[List[float]] = None  # 可选 L 型拐角中继顶点（p0 -> l_bend_point -> p1）
 
 
 @dataclass
@@ -51,8 +74,8 @@ class ToolSpec:
     radius: float  # 工具胶囊体半径（m）
     bend_angle_rad: float  # 末端折弯角度（rad，直枪为 0）
     tip_length: float  # 折弯后尖端段长度（m）
-    tcp_offset_xyz: List[float]  # 相对法兰坐标系的 TCP 位置偏置 [x, y, z]（m）
-    tcp_offset_quat_xyzw: List[float]  # 相对法兰坐标系的 TCP 姿态四元数 [qx, qy, qz, qw]
+    tcp_offset_xyz: List[float]
+    tcp_offset_quat_xyzw: List[float]
 
 
 @dataclass
@@ -82,7 +105,7 @@ class ManipulatorSpec:
     joint_upper_limits: List[float]
     joint_max_vel: List[float]
     joint_max_acc: List[float]
-    link_radii: List[float]  # 长度 7（底座 + 6 根粗壮连杆半径，m）
+    link_radii: List[float]
     base_height: float
     base_radius: float
     home_q: List[float]
@@ -93,17 +116,24 @@ class ManipulatorSpec:
 
 @dataclass
 class TargetPathMeta:
-    """单条 6-DoF 目标加工路径语义元信息。"""
+    """单条 6-DoF 目标加工路径语义元信息（Schema v3.0 五类路径标准）。"""
 
     path_id: int
-    path_type: str  # "portal_interior_seam" | "portal_rim_seam" | "cross_portal_handoff_seam" | "exterior_surface_seam"
-    reachability_mode: str  # "narrow_portal" | "multi_mode"
+    # "cross_body_corner_seam" | "deep_corner_pocket_seam" | "interior_surface_handoff_seam"
+    # | "tight_crease_exterior_seam" | "simple_accessible_seam"
+    path_type: str
+    reachability_mode: str  # "narrow_corridor" | "cross_body" | "multi_mode" | "simple"
     num_waypoints: int
     total_length_m: float
     standoff_m: float
     max_feed_speed_mps: float
-    portal_id: int = -1  # >=0 表示经由指定孔洞进入深腔加工，-1 表示外部路径
+    portal_id: int = -1  # 建议/邻近孔洞 ID
+    entry_portal_id: int = -1  # 见证解实际穿入的孔洞 ID（对侧跨窗时为对面洞口！）
     is_interior: bool = False
+    is_cross_body: bool = False  # True 表示由对侧机械臂跨窗/跨腔伸入远侧死角加工
+    is_corner_seam: bool = False  # True 表示经双壁距离校验确属真实折角/死角缝
+    surface_standoff_actual_m: float = 0.035  # 实测路点到工件三角网格的平均贴面距离（m）
+    corridor_survival_rate: float = 1.0  # ±10° 关节微扰无工件碰存活率（越低越窄越难）
     bidirectional: bool = True
     splittable: bool = True
 
@@ -132,31 +162,34 @@ class PathSegmentAssignment:
     t_end: float
     start_frame_idx: int
     end_frame_idx: int
-    j123_range_rad: float = 0.0  # 该加工段内前三轴最大角位移幅度（rad）
+    j123_range_rad: float = 0.0
+    entry_portal_id: int = -1
+    is_cross_body: bool = False
+    corridor_survival_rate: float = 1.0
 
 
 @dataclass
 class VerificationSummary:
     """
-    独立零信任终检报告摘要（v2 解耦臂间动态干涉版）。
+    独立零信任终检报告摘要（v3 贴面深角 + 解耦动态臂间干涉版）。
 
     硬验收红线：
-    - workpiece_collisions == 0（全程 Home->进洞->加工->退洞->Home 臂-工件绝对零碰）
-    - self_collisions == 0（单臂零自碰）
-    - static_base_collisions == 0（固定底座间无静态重叠）
+    - workpiece_collisions == 0 & min_workpiece_clearance_m > 0
+    - self_collisions == 0 & static_base_collisions == 0
     - joint_limit_violations == 0 & vel_limit_violations == 0
-    - home_to_start_verified == True（每台臂严格由 home_q 出发并回归）
+    - home_to_start_verified == True
     - path_coverage_ratio == 1.0 且 6-DoF 误差达标
 
-    协同挑战统计项（不判失败，供阶段二协同算法评估臂间冲突强度）：
-    - inter_robot_collisions（多臂并行见证轨迹中的动态臂间干涉帧数）
-    - min_inter_robot_clearance_m
+    质量与协同挑战连续指标（供阶段二算法与质量审计分析）：
+    - inter_robot_collisions / min_inter_robot_clearance_m
+    - avg_j123_work_range_rad / max_j123_work_range_rad
+    - avg_path_surface_dist_mm / avg_corridor_survival_rate
     """
 
     passed: bool
     num_frames_checked: int
     workpiece_collisions: int
-    inter_robot_collisions: int  # 仅作协同冲突度统计，不触发失败
+    inter_robot_collisions: int
     self_collisions: int
     static_base_collisions: int
     joint_limit_violations: int
@@ -169,17 +202,19 @@ class VerificationSummary:
     home_to_start_verified: bool = True
     avg_j123_work_range_rad: float = 0.0
     max_j123_work_range_rad: float = 0.0
+    avg_path_surface_dist_mm: float = 0.0
+    avg_corridor_survival_rate: float = 1.0
     failure_reasons: List[str] = field(default_factory=list)
 
 
 @dataclass
 class SceneMetadata:
-    """单场景完整元信息（MP3D-Synth v2 统一全高难标准）。"""
+    """单场景完整元信息（MP3D-Synth v3 全高难贴面深角标准）。"""
 
     scene_id: str
     split: str
     seed: int
-    difficulty: str  # 统一为 "hard"（全高难标准，通过连续指标描述复杂度）
+    difficulty: str  # 统一为 "hard"
     topology_family: str  # "automotive_biw" | "industrial_csg" | "exotic_topology"
     topology_subtype: str
     layout_type: str
@@ -200,7 +235,15 @@ class SceneMetadata:
     witness_makespan_s: float
     avg_j123_work_range_rad: float = 0.0
     inter_robot_conflict_frames: int = 0
-    schema_version: str = "2.0"
+    num_cross_body_paths: int = 0
+    num_corner_paths: int = 0
+    num_narrow_corridor_paths: int = 0
+    num_simple_paths: int = 0
+    avg_corridor_survival_rate: float = 1.0
+    avg_path_surface_dist_mm: float = 0.0
+    max_shell_opening_m: float = 0.0
+    shell_open_area_ratio: float = 0.0
+    schema_version: str = "3.0"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",
@@ -220,7 +263,7 @@ def save_portals(scene_dir: Path, portals: List[PortalSpec]) -> None:
 
 
 def load_portals(scene_dir: Path) -> List[PortalSpec]:
-    """从 portals.json 加载孔洞列表（若旧场景无此文件则返回空列表）。"""
+    """从 portals.json 加载孔洞列表。"""
     path = scene_dir / "portals.json"
     if not path.exists():
         return []

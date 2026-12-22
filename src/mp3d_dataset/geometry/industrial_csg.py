@@ -1,12 +1,10 @@
 """
-谱系 B（v2）：巨型封闭多腔多孔通用工业大件生成器（Closed Multi-Cavity Industrial Structures）。
+谱系 B（v3）：巨型封闭多腔紧致孔洞通用工业大件生成器（Tight-Portal & Deep-Corner Industrial Structures）。
 
-彻底告别“底板搭积木”！4 种具备完整封闭厚壁外壳、内部多层隔舱与紧致圆形/方形贯通孔洞的工业巨物
-（尺寸 2.7~3.5m × 1.5~1.9m × 1.3~1.75m）：
-1. fuselage_bulkhead: 航空机身/大型舱段多框壳体（带真圆形减重过孔的内部承力隔框 + 两侧圆角检修窗）；
-2. multi_chamber_vault: 大型厚壁 2×2/3×2 多舱室隧道钢箱（外墙与内隔墙均带紧致穿孔窗口，形成深腔迷宫）；
-3. flanged_pressure_hull: 重型多孔法兰压力舱/管箱（厚壁中空主筒体 + 四周凸缘短管人孔入口 + 内环挡板）；
-4. cellular_box_girder: 大型桥梁/船舶多孔钢构箱梁分段（上下封闭厚翼板 + 腹板多排真圆孔穿洞 + 内部斜肋舱）。
+v3 核心升级：
+1. 全面收紧真圆孔口径至 0.44~0.53m、方窗至 0.44~0.55m，保证相邻孔洞间实心墙肋 >= 0.30m；
+2. 4 种重型工业多腔体均增设内部角部纵肋/隔舱角撑，并显式导出 14+ 条真实二面角折缝 `InteriorCornerZone`
+   （顶角纵缝、底角纵缝、隔框-蒙皮 L 型内角、长腔内顶梁换臂缝、外部法兰颈根部深槽），供贴面深角路径引擎直接采样！
 """
 
 from __future__ import annotations
@@ -18,7 +16,7 @@ import numpy as np
 import trimesh
 
 from ..paths.guide_manifolds import GuideWorkspace
-from ..schema import PortalSpec
+from ..schema import InteriorCornerZone, PortalSpec
 from .anti_imprint import manifold_box, manifold_to_hull_pair, manifold_to_trimesh, union_manifolds
 from .portal_shells import (
     build_panel_with_circular_hole,
@@ -27,27 +25,142 @@ from .portal_shells import (
 )
 
 
+def _add_industrial_interior_corners(
+    corners: List[InteriorCornerZone],
+    hx: float,
+    hy: float,
+    z_bot: float,
+    z_top: float,
+    wt: float,
+    bay_xs: np.ndarray,
+    hy_top: float | None = None,
+) -> None:
+    """为任意封闭多腔工业大件注册全套贴壁内折角、隔框 L 型角、腔内长缝与外折槽。"""
+    y_in = hy - wt
+    y_t_in = (hy_top - wt) if hy_top is not None else y_in
+    z_fl = z_bot + wt
+    z_rf = z_top - wt
+
+    for side in (-1.0, 1.0):
+        stag = "right" if side > 0 else "left"
+        # 各舱内的顶角与底角深折缝（极适合对侧跨孔洞伸入加工！）
+        for bi in range(len(bay_xs) - 1):
+            x0, x1 = float(bay_xs[bi] + wt + 0.04), float(bay_xs[bi + 1] - wt - 0.04)
+            if x1 - x0 < 0.24:
+                continue
+            corners.append(
+                InteriorCornerZone(
+                    name=f"ind_{stag}_bay{bi}_top_corner",
+                    p0=[x0, float(side * y_t_in), float(z_rf)],
+                    p1=[x1, float(side * y_t_in), float(z_rf)],
+                    bisector_in=[0.0, float(-side * 0.707), -0.707],
+                    wall_normal_a=[0.0, float(-side), 0.0],
+                    wall_normal_b=[0.0, 0.0, -1.0],
+                    corner_side=[0.0, float(side), 0.0],
+                    is_interior=True,
+                    prefer_cross_body=True,
+                )
+            )
+            corners.append(
+                InteriorCornerZone(
+                    name=f"ind_{stag}_bay{bi}_bot_corner",
+                    p0=[x0, float(side * y_in), float(z_fl)],
+                    p1=[x1, float(side * y_in), float(z_fl)],
+                    bisector_in=[0.0, float(-side * 0.707), 0.707],
+                    wall_normal_a=[0.0, float(-side), 0.0],
+                    wall_normal_b=[0.0, 0.0, 1.0],
+                    corner_side=[0.0, float(side), 0.0],
+                    is_interior=True,
+                    prefer_cross_body=True,
+                )
+            )
+            # 隔框-侧壁 L 型立面深角
+            bis_L = np.array([0.55, -side * 0.65, -0.52], dtype=np.float64)
+            bis_L /= np.linalg.norm(bis_L)
+            corners.append(
+                InteriorCornerZone(
+                    name=f"ind_{stag}_bay{bi}_bulkhead_L",
+                    p0=[x0, float(side * y_t_in * 0.40), float(z_rf)],
+                    p1=[x0, float(side * y_in), float(0.5 * (z_fl + z_rf))],
+                    l_bend_point=[x0, float(side * y_t_in), float(z_rf)],
+                    bisector_in=bis_L.tolist(),
+                    wall_normal_a=[1.0, 0.0, 0.0],
+                    wall_normal_b=[0.0, float(-side), 0.0],
+                    corner_side=[0.0, float(side), 0.0],
+                    is_interior=True,
+                    prefer_cross_body=True,
+                )
+            )
+
+        # 贯穿单舱/邻舱内底角或顶角的无遮挡长焊缝（绕避实心隔框板，专供腔内换臂分段！）
+        for bi in range(len(bay_xs) - 1):
+            bx0, bx1 = float(bay_xs[bi] + wt + 0.06), float(bay_xs[bi + 1] - wt - 0.06)
+            if bx1 - bx0 >= 0.60:
+                corners.append(
+                    InteriorCornerZone(
+                        name=f"ind_{stag}_bay{bi}_long_bot_rail",
+                        p0=[bx0, float(side * y_in), float(z_fl)],
+                        p1=[bx1, float(side * y_in), float(z_fl)],
+                        bisector_in=[0.0, float(-side * 0.707), 0.707],
+                        wall_normal_a=[0.0, float(-side), 0.0],
+                        wall_normal_b=[0.0, 0.0, 1.0],
+                        corner_side=[0.0, float(side), 0.0],
+                        is_interior=True,
+                        prefer_cross_body=False,
+                    )
+                )
+        # 贯穿中央通孔底面的纵长焊缝（跨越全部隔框圆孔底部，强制多臂经不同侧窗接力分段！）
+        corners.append(
+            InteriorCornerZone(
+                name=f"ind_{stag}_center_floor_long_rail",
+                p0=[float(-hx * 0.72), float(side * 0.16), float(z_fl)],
+                p1=[float(hx * 0.72), float(side * 0.16), float(z_fl)],
+                bisector_in=[0.0, float(-side * 0.30), 0.954],
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=False,
+            )
+        )
+        # 外部顶棱深折槽（tight_crease_exterior_seam）
+        corners.append(
+            InteriorCornerZone(
+                name=f"ind_{stag}_ext_shoulder_crease",
+                p0=[float(-hx + 0.25), float(side * (hy_top if hy_top is not None else hy)), float(z_top)],
+                p1=[float(hx - 0.25), float(side * (hy_top if hy_top is not None else hy)), float(z_top)],
+                bisector_in=[0.0, float(side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=False,
+                prefer_cross_body=False,
+            )
+        )
+
+
 def generate_industrial_shell(
     guide: GuideWorkspace,
     rng: np.random.Generator,
-) -> Tuple[List[m3d.Manifold], trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]], List[PortalSpec]]:
-    """生成封闭多腔带紧致孔洞的通用工业大件主壳体、精确不封洞凸包群与孔洞定义列表。"""
+) -> Tuple[List[m3d.Manifold], trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]], List[PortalSpec], List[InteriorCornerZone], Tuple[float, float]]:
+    """生成 v3 封闭多腔紧致孔洞通用工业主壳体、精确凸包群、孔洞与结构化内角清单。"""
     hx, hy, hz = guide.half_extents
     cz = guide.center_z
     z_bot = max(0.18, cz - hz)
     z_top = cz + hz
     h_total = z_top - z_bot
-    wt = float(rng.uniform(0.065, 0.088))
+    wt = float(rng.uniform(0.068, 0.088))
     subtype = guide.topology_subtype
 
     parts: List[m3d.Manifold] = []
     portals: List[PortalSpec] = []
+    corners: List[InteriorCornerZone] = []
     pid = 0
 
-    inner_min = [float(-hx + wt + 0.06), float(-hy + wt + 0.06), float(z_bot + wt + 0.06)]
-    inner_max = [float(hx - wt - 0.06), float(hy - wt - 0.06), float(z_top - wt - 0.06)]
+    inner_min = [float(-hx + wt + 0.04), float(-hy + wt + 0.04), float(z_bot + wt + 0.04)]
+    inner_max = [float(hx - wt - 0.04), float(hy - wt - 0.04), float(z_top - wt - 0.04)]
 
-    # 落地支撑墩（把巨型工业件稳稳支在地面 Z=0 上）
+    # 落地支撑墩
     for sx in (-hx * 0.72, hx * 0.72):
         for sy in (-hy * 0.75, hy * 0.75):
             parts.append(
@@ -58,13 +171,11 @@ def generate_industrial_shell(
             )
 
     if subtype == "fuselage_bulkhead":
-        # 1. 航空机身/拱顶多隔框舱段：底板、斜肩顶壳、两侧多圆孔/方窗蒙皮、内部带真圆孔承力隔框
         parts.append(manifold_box(np.array([-hx, -hy, z_bot]), np.array([hx, hy, z_bot + wt])))
-        # 顶盖开设 1~2 个紧致顶部检修天窗
-        top_w = float(rng.uniform(0.50, 0.64))
-        top_h = float(rng.uniform(0.50, 0.64))
-        hy_top = hy * 0.74
-        z_sh = z_bot + h_total * 0.66
+        top_w = float(rng.uniform(0.45, 0.54))
+        top_h = float(rng.uniform(0.45, 0.54))
+        hy_top = hy * 0.76
+        z_sh = z_bot + h_total * 0.78
         parts.extend(
             build_panel_with_rect_holes(
                 origin=np.array([0.0, 0.0, z_top - 0.5 * wt]),
@@ -89,16 +200,15 @@ def generate_industrial_shell(
                 width=top_w,
                 height=top_h,
                 wall_thickness=wt,
-                cavity_depth=float(h_total * 0.75),
+                cavity_depth=float(h_total * 0.80),
                 cavity_bbox_min=inner_min,
                 cavity_bbox_max=inner_max,
             )
         )
         pid += 1
 
-        # 两侧倾斜肩板（闭合连接侧壁与窄顶盖，呈现流畅锐利的航空机身八边形截面！）
+        # 流畅贴合八边形斜肩蒙皮
         for side in (-1.0, 1.0):
-            # 沿 X 分 3 段斜肩蒙皮，注意 depth 对应沿 X 的长度、width 对应垂直于斜面的板厚 wt
             for x0, x1 in [(-hx, -hx * 0.34), (-hx * 0.34, hx * 0.34), (hx * 0.34, hx)]:
                 parts.append(
                     convex_beam_between(
@@ -110,7 +220,7 @@ def generate_industrial_shell(
                     )
                 )
 
-        # 两侧直壁（每侧沿 X 分 3 舱，每舱开一个紧致真圆孔或圆角矩形检修孔！）
+        # 两侧直壁：3 舱每舱开设紧致真圆孔（直径 0.44~0.52m，相邻圆孔实心壁距 >= 0.45m！）
         bay_xs = np.linspace(-hx, hx, 4)
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
@@ -118,7 +228,7 @@ def generate_industrial_shell(
                 bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
                 bcx = 0.5 * (bx0 + bx1)
                 bcz = 0.5 * (z_bot + wt + z_sh)
-                r_hole = float(np.clip(min(bx1 - bx0, z_sh - z_bot - wt) * 0.31, 0.24, 0.31))
+                r_hole = float(np.clip(min(bx1 - bx0, z_sh - z_bot - wt) * 0.31, 0.275, 0.295))
                 parts.extend(
                     build_panel_with_circular_hole(
                         center=np.array([bcx, y_wall, bcz]),
@@ -144,16 +254,15 @@ def generate_industrial_shell(
                         width=float(2.0 * r_hole),
                         height=float(2.0 * r_hole),
                         wall_thickness=wt,
-                        cavity_depth=float(hy * 1.4),
+                        cavity_depth=float(hy * 1.75),
                         cavity_bbox_min=[bx0 + wt, inner_min[1], inner_min[2]],
                         cavity_bbox_max=[bx1 - wt, inner_max[1], inner_max[2]],
                     )
                 )
                 pid += 1
 
-        # 内部 2 道承力隔框 + 前后端面框（全部带真圆形贯通孔！）
         for idx_f, xf in enumerate([-hx + 0.5 * wt, bay_xs[1], bay_xs[2], hx - 0.5 * wt]):
-            r_bulk = float(np.clip(min(hy * 0.55, h_total * 0.32), 0.27, 0.36))
+            r_bulk = float(np.clip(min(hy * 0.44, h_total * 0.26), 0.23, 0.27))
             parts.extend(
                 build_panel_with_circular_hole(
                     center=np.array([float(xf), 0.0, 0.5 * (z_bot + z_top)]),
@@ -181,27 +290,25 @@ def generate_industrial_shell(
                         width=float(2.0 * r_bulk),
                         height=float(2.0 * r_bulk),
                         wall_thickness=wt,
-                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 0.9),
+                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 1.0),
                         cavity_bbox_min=inner_min,
                         cavity_bbox_max=inner_max,
                     )
                 )
                 pid += 1
+        _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs, hy_top=hy_top)
 
     elif subtype == "multi_chamber_vault":
-        # 2. 大型厚壁多舱室隧道钢箱（底板、顶板、前后左右四壁全封闭开紧致窗洞 + 内部带孔隔舱墙）
         n_bays = int(rng.choice([2, 3]))
         bay_xs = np.linspace(-hx, hx, n_bays + 1)
-
         parts.append(manifold_box(np.array([-hx, -hy, z_bot]), np.array([hx, hy, z_bot + wt])))
 
-        # 顶板每舱开 1 个紧致天窗
         top_holes = []
         for bi in range(n_bays):
             bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
             bcx = 0.5 * (bx0 + bx1)
-            tw = float(np.clip((bx1 - bx0) * 0.55, 0.46, 0.62))
-            th = float(np.clip(2.0 * hy * 0.42, 0.48, 0.62))
+            tw = float(np.clip((bx1 - bx0) * 0.48, 0.44, 0.54))
+            th = float(np.clip(2.0 * hy * 0.36, 0.44, 0.54))
             top_holes.append((bcx - 0.5 * tw, bcx + 0.5 * tw, -0.5 * th, 0.5 * th))
             portals.append(
                 PortalSpec(
@@ -215,7 +322,7 @@ def generate_industrial_shell(
                     width=tw,
                     height=th,
                     wall_thickness=wt,
-                    cavity_depth=float(h_total * 0.78),
+                    cavity_depth=float(h_total * 0.80),
                     cavity_bbox_min=[bx0 + wt, inner_min[1], inner_min[2]],
                     cavity_bbox_max=[bx1 - wt, inner_max[1], inner_max[2]],
                 )
@@ -234,16 +341,15 @@ def generate_industrial_shell(
             )
         )
 
-        # 左右两侧外墙：每舱错落高度开设紧致矩形工艺窗洞
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
             s_holes = []
             for bi in range(n_bays):
                 bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
                 bcx = 0.5 * (bx0 + bx1)
-                ww = float(np.clip((bx1 - bx0) * 0.58, 0.48, 0.66))
-                wh = float(np.clip(h_total * 0.48, 0.48, 0.64))
-                vz = cz + float(rng.uniform(-0.10, 0.10))
+                ww = float(np.clip((bx1 - bx0) * 0.56, 0.52, 0.59))
+                wh = float(np.clip(h_total * 0.46, 0.52, 0.59))
+                vz = cz + float(rng.uniform(-0.08, 0.08))
                 s_holes.append((bcx - 0.5 * ww, bcx + 0.5 * ww, vz - 0.5 * wh, vz + 0.5 * wh))
                 portals.append(
                     PortalSpec(
@@ -257,7 +363,7 @@ def generate_industrial_shell(
                         width=ww,
                         height=wh,
                         wall_thickness=wt,
-                        cavity_depth=float(hy * 1.45),
+                        cavity_depth=float(hy * 1.75),
                         cavity_bbox_min=[bx0 + wt, inner_min[1], inner_min[2]],
                         cavity_bbox_max=[bx1 - wt, inner_max[1], inner_max[2]],
                     )
@@ -276,9 +382,8 @@ def generate_industrial_shell(
                 )
             )
 
-        # 前后端壁 + 内部隔舱墙（全部带真圆孔贯通！）
         for idx_w, xw in enumerate(bay_xs):
-            r_h = float(np.clip(min(hy * 0.52, h_total * 0.30), 0.25, 0.34))
+            r_h = float(np.clip(min(hy * 0.44, h_total * 0.25), 0.23, 0.27))
             parts.extend(
                 build_panel_with_circular_hole(
                     center=np.array([float(xw), 0.0, cz]),
@@ -306,31 +411,29 @@ def generate_industrial_shell(
                         width=float(2.0 * r_h),
                         height=float(2.0 * r_h),
                         wall_thickness=wt,
-                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 0.9),
+                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 1.0),
                         cavity_bbox_min=inner_min,
                         cavity_bbox_max=inner_max,
                     )
                 )
                 pid += 1
+        _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs)
 
     elif subtype == "flanged_pressure_hull":
-        # 3. 重型多孔法兰压力舱/工艺容器（封闭厚壁箱筒 + 4~6 根凸出外部的法兰人孔短管通道！）
         parts.append(manifold_box(np.array([-hx, -hy, z_bot]), np.array([hx, hy, z_bot + wt])))
         parts.append(manifold_box(np.array([-hx, -hy, z_top - wt]), np.array([hx, hy, z_top])))
 
-        # 两侧开设 2 个带突出外法兰短管（Nozzle Collar）的紧致方/圆孔，形成深套筒穿洞挑战！
-        collar_len = float(rng.uniform(0.16, 0.26))
+        collar_len = float(rng.uniform(0.07, 0.12))
         xs_nozzle = [-hx * 0.44, hx * 0.44]
         for side in (-1.0, 1.0):
             y_wall = side * (hy - 0.5 * wt)
             s_holes = []
             for ni, xn in enumerate(xs_nozzle):
-                nw = float(rng.uniform(0.50, 0.62))
-                nh = float(rng.uniform(0.50, 0.62))
-                zc = cz + float(rng.uniform(-0.08, 0.08))
+                nw = float(rng.uniform(0.54, 0.59))
+                nh = float(rng.uniform(0.54, 0.59))
+                zc = cz + float(rng.uniform(-0.07, 0.07))
                 s_holes.append((xn - 0.5 * nw, xn + 0.5 * nw, zc - 0.5 * nh, zc + 0.5 * nh))
 
-                # 在孔洞外侧加装 4 块围成凸出方管法兰短套筒（让穿洞隧道深度达到 25~34cm！）
                 y_in = side * hy
                 y_out = side * (hy + collar_len)
                 y0, y1 = min(y_in, y_out), max(y_in, y_out)
@@ -345,14 +448,14 @@ def generate_industrial_shell(
                         portal_id=pid,
                         name=f"hull_nozzle_{'r' if side > 0 else 'l'}_{ni}",
                         shape="rect",
-                        center=[float(xn), float(y_out), float(zc)],
+                        center=[float(xn), float(0.5 * (y_wall + y_out)), float(zc)],
                         entry_normal=[0.0, float(side), 0.0],
                         tangent_u=[1.0, 0.0, 0.0],
                         tangent_v=[0.0, 0.0, 1.0],
                         width=nw,
                         height=nh,
                         wall_thickness=float(wt + collar_len),
-                        cavity_depth=float(hy * 1.4 + collar_len),
+                        cavity_depth=float(hy * 1.75 + collar_len),
                         cavity_bbox_min=inner_min,
                         cavity_bbox_max=inner_max,
                     )
@@ -372,9 +475,9 @@ def generate_industrial_shell(
                 )
             )
 
-        # 前后封头端面 + 中央内部环形带圆孔挡板
+        bay_xs = np.array([-hx, 0.0, hx], dtype=np.float64)
         for idx_e, xe in enumerate([-hx + 0.5 * wt, 0.0, hx - 0.5 * wt]):
-            r_h = float(np.clip(min(hy * 0.50, h_total * 0.30), 0.26, 0.34))
+            r_h = float(np.clip(min(hy * 0.44, h_total * 0.25), 0.23, 0.27))
             parts.extend(
                 build_panel_with_circular_hole(
                     center=np.array([float(xe), 0.0, cz]),
@@ -402,26 +505,26 @@ def generate_industrial_shell(
                         width=float(2.0 * r_h),
                         height=float(2.0 * r_h),
                         wall_thickness=wt,
-                        cavity_depth=float(hx * 0.85),
+                        cavity_depth=float(hx * 0.95),
                         cavity_bbox_min=inner_min,
                         cavity_bbox_max=inner_max,
                     )
                 )
                 pid += 1
+        _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs)
 
     else:
-        # 4. cellular_box_girder: 大型桥梁/船体多孔钢构箱梁（上下封闭厚翼板带孔 + 两侧多排大圆孔腹板 + 内斜肋）
+        # cellular_box_girder（顶孔对准前后两舱中心 ±0.66*hx，彻底避开 ±0.33*hx 处的内部隔框！）
         parts.append(manifold_box(np.array([-hx, -hy * 1.08, z_bot]), np.array([hx, hy * 1.08, z_bot + wt])))
-        # 顶部翼板开设 2 个紧致圆孔检查口
-        for xi_i, xc in enumerate([-hx * 0.45, hx * 0.45]):
-            r_top = float(np.clip(hy * 0.38, 0.25, 0.32))
+        for xi_i, xc in enumerate([-hx * 0.66, hx * 0.66]):
+            r_top = float(np.clip(hy * 0.34, 0.25, 0.285))
             parts.extend(
                 build_panel_with_circular_hole(
                     center=np.array([xc, 0.0, z_top - 0.5 * wt]),
                     u_axis=np.array([1.0, 0.0, 0.0]),
                     v_axis=np.array([0.0, 1.0, 0.0]),
                     n_axis=np.array([0.0, 0.0, 1.0]),
-                    outer_w=hx,
+                    outer_w=hx * 0.68,
                     outer_h=2.0 * hy * 1.08,
                     hole_radius=r_top,
                     thickness=wt,
@@ -440,21 +543,27 @@ def generate_industrial_shell(
                     width=float(2.0 * r_top),
                     height=float(2.0 * r_top),
                     wall_thickness=wt,
-                    cavity_depth=float(h_total * 0.78),
+                    cavity_depth=float(h_total * 0.80),
                     cavity_bbox_min=inner_min,
                     cavity_bbox_max=inner_max,
                 )
             )
             pid += 1
+        # 顶盖中央实心段封口（严丝合缝连接前后两块顶板）
+        parts.append(
+            manifold_box(
+                np.array([-hx * 0.32, -hy * 1.08, z_top - wt]),
+                np.array([hx * 0.32, hy * 1.08, z_top]),
+            )
+        )
 
-        # 两侧厚腹板：沿长度方向开 3 个规整真圆穿孔（典型大型钢构箱梁/船体减重孔形态！）
         bay_xs = np.linspace(-hx, hx, 4)
         for side in (-1.0, 1.0):
             y_web = side * (hy - 0.5 * wt)
             for bi in range(3):
                 bx0, bx1 = float(bay_xs[bi]), float(bay_xs[bi + 1])
                 bcx = 0.5 * (bx0 + bx1)
-                r_web = float(np.clip(min(bx1 - bx0, h_total - 2.0 * wt) * 0.30, 0.25, 0.32))
+                r_web = float(np.clip(min(bx1 - bx0, h_total - 2.0 * wt) * 0.31, 0.275, 0.295))
                 parts.extend(
                     build_panel_with_circular_hole(
                         center=np.array([bcx, y_web, cz]),
@@ -480,16 +589,15 @@ def generate_industrial_shell(
                         width=float(2.0 * r_web),
                         height=float(2.0 * r_web),
                         wall_thickness=wt,
-                        cavity_depth=float(hy * 1.45),
+                        cavity_depth=float(hy * 1.75),
                         cavity_bbox_min=[bx0 + wt, inner_min[1], inner_min[2]],
                         cavity_bbox_max=[bx1 - wt, inner_max[1], inner_max[2]],
                     )
                 )
                 pid += 1
 
-        # 内部 2 道带大圆孔的横向隔肋 + 端面封板（同样带圆孔）
         for idx_r, xr in enumerate([-hx + 0.5 * wt, bay_xs[1], bay_xs[2], hx - 0.5 * wt]):
-            r_rib = float(np.clip(min(hy * 0.50, h_total * 0.30), 0.26, 0.34))
+            r_rib = float(np.clip(min(hy * 0.44, h_total * 0.25), 0.23, 0.27))
             parts.extend(
                 build_panel_with_circular_hole(
                     center=np.array([float(xr), 0.0, cz]),
@@ -517,21 +625,22 @@ def generate_industrial_shell(
                         width=float(2.0 * r_rib),
                         height=float(2.0 * r_rib),
                         wall_thickness=wt,
-                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 0.9),
+                        cavity_depth=float((bay_xs[1] - bay_xs[0]) * 1.0),
                         cavity_bbox_min=inner_min,
                         cavity_bbox_max=inner_max,
                     )
                 )
                 pid += 1
+        _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs)
 
     combined = union_manifolds(parts)
     if combined is None:
-        return [], trimesh.Trimesh(), [], []
+        return [], trimesh.Trimesh(), [], [], [], (0.0, 0.0)
     exact_hulls = [manifold_to_hull_pair(p) for p in parts]
-    return parts, manifold_to_trimesh(combined), exact_hulls, portals
+    max_open = max((max(p.width, p.height) for p in portals), default=0.0)
+    return parts, manifold_to_trimesh(combined), exact_hulls, portals, corners, (float(max_open), 0.14)
 
 
-# 兼容旧测试导入接口
 def generate_industrial_csg_workpiece(
     guide: GuideWorkspace,
     swept,
@@ -539,5 +648,5 @@ def generate_industrial_csg_workpiece(
     baffle_count: int,
     rng: np.random.Generator,
 ) -> Tuple[trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]]]:
-    _, mesh, hulls, _ = generate_industrial_shell(guide, rng)
+    _, mesh, hulls, _, _, _ = generate_industrial_shell(guide, rng)
     return mesh, hulls

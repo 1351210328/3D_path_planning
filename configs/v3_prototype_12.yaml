@@ -1,0 +1,36 @@
+# MP3D-Synth v3 里程碑一：12 场景全子类型基准原型配置（三大谱系 × 4 子类型 = 全部 12 种子类型各 1 个！）
+dataset_name: "mp3d_v3_prototype_12"
+output_dir: "datasets/mp3d_v3_prototype_12"
+base_seed: 20260701
+workers: 12
+max_retries_per_scene: 12
+
+path_step_m: 0.028
+traj_dt_s: 0.025
+coacd_threshold: 0.072
+coacd_max_hulls: 56
+sdf_grid_resolution: 54
+
+splits:
+  train: 12
+  val: 0
+  test: 0
+
+# 三大家族各严格 4 个场景 -> 均衡覆盖全部 12 种子类型各 1 个
+topology_families:
+  automotive_biw: 0.334
+  industrial_csg: 0.333
+  exotic_topology: 0.333
+
+# v3 取消难度分级，统一 All-Hard 紧致窄洞 + 90% 高难贴面深角/对侧跨窗 + 10% 常规简单路径
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [12, 18]
+    handoff_path_ratio: [0.18, 0.25]
+    free_space_path_ratio: [0.10, 0.15]
+    multi_mode_ratio: 0.25
+    clearance_m: [0.018, 0.045]
+    baffle_count: [3, 6]
+    max_interior_j123_span_rad: 0.68

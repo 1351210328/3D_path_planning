@@ -34,10 +34,16 @@ ROBOT_COLORS_RGBA = [
 ]
 
 PATH_COLORS_RGBA = {
-    "portal_interior_seam": (0.00, 0.88, 1.00, 1.0),       # 洞内深腔：霓虹青
-    "portal_rim_seam": (0.72, 0.94, 0.05, 1.0),            # 孔缘周边：亮柠黄
-    "cross_portal_handoff_seam": (1.00, 0.18, 0.52, 1.0),  # 跨洞换臂：艳品红
-    "exterior_surface_seam": (0.98, 0.58, 0.12, 1.0),      # 外部轮廓：琥珀橙
+    "cross_body_corner_seam": (1.00, 0.20, 0.02, 1.0),         # 对侧跨窗深角：亮红橙（一眼定位高难王牌！）
+    "deep_corner_pocket_seam": (0.00, 0.88, 1.00, 1.0),        # 深腔隐蔽折角：霓虹青
+    "interior_surface_handoff_seam": (1.00, 0.16, 0.54, 1.0),  # 腔内跨洞换臂：艳品红
+    "tight_crease_exterior_seam": (0.72, 0.94, 0.05, 1.0),     # 外部深折槽角：亮柠黄
+    "simple_accessible_seam": (0.52, 0.78, 1.00, 1.0),         # 10% 常规简单：浅冰蓝
+    # 兼容 v2 路径类别名
+    "portal_interior_seam": (0.00, 0.88, 1.00, 1.0),
+    "portal_rim_seam": (0.72, 0.94, 0.05, 1.0),
+    "cross_portal_handoff_seam": (1.00, 0.18, 0.52, 1.0),
+    "exterior_surface_seam": (0.98, 0.58, 0.12, 1.0),
 }
 
 
@@ -235,7 +241,7 @@ def _build_workpiece(
         "Mat_Workpiece_Solid", base_col, metallic=0.58, roughness=0.34, alpha=1.0
     )
     mat_xray = _make_pbr_material(
-        "Mat_Workpiece_XRay", (0.36, 0.54, 0.74, 1.0), metallic=0.12, roughness=0.22, alpha=0.30
+        "Mat_Workpiece_XRay", (0.32, 0.50, 0.72, 1.0), metallic=0.02, roughness=0.42, alpha=0.22
     )
     obj.data.materials.append(mat_opaque)
     obj.data.materials.append(mat_xray)
@@ -475,7 +481,7 @@ def _build_target_paths(payload: dict) -> None:
     mats = {}
     for ptype, rgba in PATH_COLORS_RGBA.items():
         mats[ptype] = _make_pbr_material(
-            f"Mat_Path_{ptype}", rgba, metallic=0.05, roughness=0.25, emission_strength=1.85
+            f"Mat_Path_{ptype}", rgba, metallic=0.05, roughness=0.22, emission_strength=2.8
         )
 
     paths_meta = json.loads(str(payload["paths_meta_json"].item()))
@@ -488,7 +494,7 @@ def _build_target_paths(payload: dict) -> None:
 
         curve_data = bpy.data.curves.new(name=f"PathCurve_{pid}", type="CURVE")
         curve_data.dimensions = "3D"
-        curve_data.bevel_depth = 0.0095
+        curve_data.bevel_depth = 0.0115
         curve_data.bevel_resolution = 4
         spline = curve_data.splines.new("POLY")
         spline.points.add(len(pts) - 1)
@@ -497,7 +503,7 @@ def _build_target_paths(payload: dict) -> None:
 
         obj = bpy.data.objects.new(f"TargetPath_{pid:02d}_{ptype}", curve_data)
         paths_coll.objects.link(obj)
-        obj.data.materials.append(mats.get(ptype, mats["portal_interior_seam"]))
+        obj.data.materials.append(mats.get(ptype, mats["deep_corner_pocket_seam"]))
 
 
 def _create_camera(name: str, cam_pos: Tuple[float, float, float], target: Tuple[float, float, float], lens: float = 36.0) -> bpy.types.Object:

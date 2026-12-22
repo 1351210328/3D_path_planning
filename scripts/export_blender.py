@@ -71,16 +71,21 @@ def _select_hero_frame_and_closeup(
             if a.start_frame_idx <= orig_f <= a.end_frame_idx:
                 p = path_by_id.get(a.path_id)
                 if p is not None and p.meta.is_interior:
-                    hero_score += 3.5
-                    portal = portal_by_id.get(p.meta.portal_id)
+                    hero_score += (5.0 if a.is_cross_body else 3.2)
+                    use_pid = a.entry_portal_id if a.entry_portal_id >= 0 else p.meta.portal_id
+                    portal = portal_by_id.get(use_pid)
                     if portal is not None:
                         q_f = scene.witness_joint_trajs[a.robot_id, orig_f]
                         tcp_p, _ = kins[a.robot_id].fk_tcp(q_f)
                         p_c = np.asarray(portal.center, dtype=np.float64)
                         p_n = np.asarray(portal.entry_normal, dtype=np.float64)
                         depth_in = float(np.dot(p_c - tcp_p, p_n))
-                        # 优先挑选侧向水平孔洞且深入程度恰到好处（0.15~0.55m）的精彩钻洞帧
-                        cu_score = (2.0 if abs(p_n[2]) < 0.5 else 0.8) + max(0.0, min(0.6, depth_in)) * 3.0
+                        # 最优先抓拍对侧跨窗深角（is_cross_body=True）穿洞精彩瞬间！
+                        cu_score = (
+                            (6.0 if a.is_cross_body else 1.5)
+                            + (2.0 if abs(p_n[2]) < 0.5 else 0.6)
+                            + max(0.0, min(1.0, depth_in)) * 2.5
+                        )
                         if cu_score > best_cu_score:
                             best_cu_score = cu_score
                             best_cu_idx = sub_i
@@ -220,8 +225,8 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     canvas = Image.new("RGB", (w * 2 + gap * 3, h * 2 + header_h + gap * 3), (244, 246, 249))
     draw = ImageDraw.Draw(canvas)
 
-    f_title = _load_font(24)
-    f_sub = _load_font(17)
+    f_title = _load_font(19)
+    f_sub = _load_font(15)
     f_badge = _load_font(18)
 
     ext = meta.get("workpiece_extents_m", [0.0, 0.0, 0.0])
@@ -229,21 +234,24 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     min_cl_mm = float(ver.get("min_workpiece_clearance_m", 0.0)) * 1000.0
     j123_deg = float(np.rad2deg(meta.get("avg_j123_work_range_rad", 0.0)))
     conflicts = int(meta.get("inter_robot_conflict_frames", 0))
+    surf_mm = float(meta.get("avg_path_surface_dist_mm", 0.0))
+    surv_pct = float(meta.get("avg_corridor_survival_rate", 1.0)) * 100.0
+    max_open = float(meta.get("max_shell_opening_m", 0.0))
 
     line1 = (
-        f"MP3D-Synth v2 | {meta['scene_id']}  "
+        f"MP3D-Synth v3 | {meta['scene_id']}  "
         f"[{meta['topology_family']} / {meta['topology_subtype']}]  "
-        f"Workpiece: {ext[0]:.2f}m x {ext[1]:.2f}m x {ext[2]:.2f}m"
+        f"Workpiece: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m (MaxOpen: {max_open:.2f}m) | "
+        f"Robots: {meta['num_robots']} ({meta['layout_type']}) | Portals: {meta.get('num_portals', 0)}"
     )
     line2 = (
-        f"Robots: {meta['num_robots']} ({meta['layout_type']}) | "
-        f"Portals: {meta.get('num_portals', 0)} | "
-        f"Paths: {meta['num_paths']} (Interior: {meta.get('num_interior_paths', 0)}, Handoff: {meta['num_handoff_paths']}) | "
-        f"Min WP Clear: {min_cl_mm:.1f}mm | Avg J123: {j123_deg:.1f} deg | Inter-Arm Conflicts: {conflicts}f | "
-        f"Cyan=Interior  Lime=Rim  Pink=Handoff"
+        f"Paths: {meta['num_paths']} (Int:{meta.get('num_interior_paths',0)}, CrossBody:{meta.get('num_cross_body_paths',0)}, "
+        f"Corner:{meta.get('num_corner_paths',0)}, Handoff:{meta['num_handoff_paths']}, Simple:{meta.get('num_simple_paths',0)}) | "
+        f"SurfDist:{surf_mm:.1f}mm | Clear:{min_cl_mm:.1f}mm | CorrSurv:{surv_pct:.0f}% | J123:{j123_deg:.1f}deg | Conflict:{conflicts}f | "
+        f"Red=CrossBody Cyan=Corner Pink=Handoff Lime=Crease Blue=Simple"
     )
-    draw.text((20, 14), line1, fill=(22, 28, 38), font=f_title)
-    draw.text((20, 52), line2, fill=(58, 68, 84), font=f_sub)
+    draw.text((18, 14), line1, fill=(22, 28, 38), font=f_title)
+    draw.text((18, 52), line2, fill=(58, 68, 84), font=_load_font(15))
 
     positions = [
         (gap, header_h + gap),

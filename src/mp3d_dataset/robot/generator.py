@@ -19,10 +19,10 @@ from ..schema import LinkGeomSpec, ManipulatorSpec, ToolSpec
 
 
 def _sample_tool(rng: np.random.Generator, scale: float) -> ToolSpec:
-    """生成带实体护套与细长尖端的工业末端工具（点胶枪 / 折角喷枪 / L 型焊枪），利于深入窄洞作业。"""
-    tool_type = str(rng.choice(["straight_gun", "angled_gun", "l_bracket_tool"], p=[0.30, 0.45, 0.25]))
-    length = float(rng.uniform(0.20, 0.32) * np.clip(scale, 0.90, 1.15))
-    radius = float(rng.uniform(0.024, 0.032))
+    """生成带实体护套与细长鹅颈尖端的工业末端工具（点胶枪 / 长折角喷枪 / L 型焊枪，适配跨腔深角加工）。"""
+    tool_type = str(rng.choice(["straight_gun", "angled_gun", "l_bracket_tool"], p=[0.22, 0.50, 0.28]))
+    length = float(rng.uniform(0.30, 0.42) * np.clip(scale, 0.92, 1.08))
+    radius = float(rng.uniform(0.022, 0.028))
 
     if tool_type == "straight_gun":
         bend_angle = 0.0
@@ -30,8 +30,8 @@ def _sample_tool(rng: np.random.Generator, scale: float) -> ToolSpec:
         tcp_xyz = [length, 0.0, 0.0]
         rot = Rotation.from_euler("y", np.pi / 2.0)
     elif tool_type == "angled_gun":
-        bend_angle = float(rng.uniform(np.deg2rad(28.0), np.deg2rad(52.0)))
-        tip_len = float(rng.uniform(0.09, 0.15))
+        bend_angle = float(rng.uniform(np.deg2rad(30.0), np.deg2rad(55.0)))
+        tip_len = float(rng.uniform(0.11, 0.17))
         main_len = length * 0.62
         tcp_xyz = [
             main_len + tip_len * float(np.cos(bend_angle)),
@@ -42,7 +42,7 @@ def _sample_tool(rng: np.random.Generator, scale: float) -> ToolSpec:
         length = main_len
     else:
         bend_angle = float(np.pi / 2.0)
-        tip_len = float(rng.uniform(0.10, 0.16))
+        tip_len = float(rng.uniform(0.11, 0.17))
         main_len = length * 0.58
         tcp_xyz = [main_len, 0.0, -tip_len]
         rot = Rotation.from_euler("y", np.pi)
@@ -78,25 +78,26 @@ def generate_manipulator_spec(
             )
         )
 
-    reach = float(target_reach if target_reach is not None else rng.uniform(1.75, 2.25))
-    scale = reach / 1.95
+    reach = float(target_reach if target_reach is not None else rng.uniform(2.52, 2.82))
+    scale = reach / 2.55
 
-    base_radius = float(rng.uniform(0.155, 0.185) * np.clip(scale, 0.90, 1.08))
-    base_height = float(max(2.15 * base_radius, rng.uniform(0.40, 0.50) * np.clip(scale, 0.90, 1.15)))
+    base_radius = float(rng.uniform(0.145, 0.168))
+    # 关键几何匹配公式：z_shoulder(0.50~0.58m) + a2(0.66~0.76m) ≈ 1.20~1.30m == 车窗/孔洞中心高度！
+    # 确保无论够取底角还是顶角，粗壮肘部自然处于窗洞中心高度外侧，纤长前臂水平直穿窄洞零碰跨腔！
+    base_height = float(max(2.05 * base_radius, rng.uniform(0.32, 0.39)))
     tool = _sample_tool(rng, scale)
     tool_reach = float(np.linalg.norm(tool.tcp_offset_xyz))
 
-    # 分配大臂与前臂长度（工业涂胶/焊接臂典型前臂略长，方便深入窄洞）
-    arm_budget = max(1.05, reach - tool_reach - 0.18 * scale)
+    arm_budget = max(1.55, reach - tool_reach - 0.12 * scale)
 
     if family == "industrial_spherical":
-        a1 = float(rng.uniform(0.15, 0.22) * scale)
-        d1_top = float(rng.uniform(0.22, 0.30) * scale)
-        upper_ratio = float(rng.uniform(0.42, 0.49))  # 前臂略长，更擅长深入窄洞
+        a1 = float(rng.uniform(0.12, 0.17) * scale)
+        d1_top = float(rng.uniform(0.16, 0.21))
+        upper_ratio = float(rng.uniform(0.31, 0.36))  # 紧致大臂(0.66~0.76m) + 纤长穿洞前臂(1.32~1.52m)
         a2 = arm_budget * upper_ratio
         d4 = arm_budget * (1.0 - upper_ratio)
-        a3 = float(rng.uniform(0.08, 0.15) * scale)
-        d6 = float(rng.uniform(0.11, 0.16) * scale)
+        a3 = float(rng.uniform(0.03, 0.07))
+        d6 = float(rng.uniform(0.10, 0.14))
 
         joint_origins = [
             [0.0, 0.0, base_height],
@@ -119,9 +120,9 @@ def generate_manipulator_spec(
         home_q = [0.0, -0.58, -0.45, 0.0, 0.45, 0.0]
 
     elif family == "offset_wrist":
-        d1_top = float(rng.uniform(0.22, 0.30) * scale)
-        y_shoulder = float(rng.uniform(0.13, 0.18) * scale) * float(rng.choice([-1.0, 1.0]))
-        upper_ratio = float(rng.uniform(0.45, 0.52))
+        d1_top = float(rng.uniform(0.16, 0.21))
+        y_shoulder = float(rng.uniform(0.11, 0.15)) * float(rng.choice([-1.0, 1.0]))
+        upper_ratio = float(rng.uniform(0.32, 0.37))
         a2 = arm_budget * upper_ratio
         a3 = arm_budget * (1.0 - upper_ratio)
         y_wrist = -np.sign(y_shoulder) * float(rng.uniform(0.10, 0.14) * scale)
@@ -149,13 +150,13 @@ def generate_manipulator_spec(
         home_q = [0.0, -0.62, -0.48, -0.25, 0.0, 0.0]
 
     else:
-        a1 = float(rng.uniform(0.16, 0.24) * scale)
-        d1_top = float(rng.uniform(0.22, 0.30) * scale)
-        upper_ratio = float(rng.uniform(0.40, 0.48))
+        a1 = float(rng.uniform(0.12, 0.17) * scale)
+        d1_top = float(rng.uniform(0.16, 0.21))
+        upper_ratio = float(rng.uniform(0.31, 0.36))
         a2 = arm_budget * upper_ratio
         d4 = arm_budget * (1.0 - upper_ratio)
-        a3 = float(rng.uniform(0.04, 0.14) * scale)
-        d6 = float(rng.uniform(0.10, 0.15) * scale)
+        a3 = float(rng.uniform(0.03, 0.07))
+        d6 = float(rng.uniform(0.10, 0.13))
 
         joint_origins = [
             [0.0, 0.0, base_height],
@@ -187,16 +188,16 @@ def generate_manipulator_spec(
     joint_max_vel = [float(v * vel_scale) for v in [1.70, 1.55, 1.90, 2.90, 3.10, 3.80]]
     joint_max_acc = [float(v * 2.8) for v in joint_max_vel]
 
-    # 粗壮真实工业机械臂体积半径（底座粗重、大臂厚实、前臂兼顾刚性与钻洞灵活性）
-    r_scale = float(np.clip(scale, 0.88, 1.15) * rng.uniform(0.92, 1.08))
+    # 粗壮真实工业机械臂体积半径（底座粗重、大臂厚实、长前臂兼顾刚性与钻窄洞灵活性）
+    r_scale = float(np.clip(scale, 0.95, 1.04) * rng.uniform(0.96, 1.04))
     link_radii = [
-        base_radius,  # base (~0.17-0.21m)
-        float(0.135 * r_scale),  # link_1（腰转回转塔）
-        float(0.095 * r_scale),  # link_2（粗壮大臂，直径 ~19cm）
-        float(0.076 * r_scale),  # link_3（肘部前段）
-        float(0.064 * r_scale),  # link_4（穿洞前臂，直径 ~13cm）
-        float(0.050 * r_scale),  # link_5（球形/偏置手腕）
-        float(0.042 * r_scale),  # link_6（法兰端）
+        base_radius,  # base (~0.17-0.20m)
+        float(0.130 * r_scale),  # link_1（腰转回转塔）
+        float(0.090 * r_scale),  # link_2（粗壮大臂，直径 ~18cm）
+        float(0.068 * r_scale),  # link_3（肘部前段，直径 ~14cm）
+        float(0.058 * r_scale),  # link_4（穿洞纤长前臂，直径 ~11.6cm，仿涂胶空心腕臂）
+        float(0.046 * r_scale),  # link_5（球形/偏置手腕）
+        float(0.038 * r_scale),  # link_6（法兰端）
     ]
 
     approx_reach = float(sum(float(np.linalg.norm(o)) for o in joint_origins[1:]) + tool_reach)
@@ -264,24 +265,17 @@ def get_link_capsules_local(spec: ManipulatorSpec) -> List[LinkGeomSpec]:
     )
 
     t = spec.tool
+    tcp_arr = np.asarray(t.tcp_offset_xyz, dtype=np.float64)
     if t.tool_type == "straight_gun":
+        # 主枪体 + 细长锥形喷嘴尖端（尖端缩回 8mm 留出真实涂胶/电弧离缝，防止粗大球帽卡死在 90° 墙角！）
+        split_pt = (tcp_arr * 0.65).tolist()
+        tip_end = (tcp_arr * max(0.85, 1.0 - 0.008 / max(1e-4, float(np.linalg.norm(tcp_arr))))).tolist()
         capsules.append(
             LinkGeomSpec(
                 name="tool_main_cap",
                 parent_joint_idx=7,
                 p0_local=[0.0, 0.0, 0.0],
-                p1_local=list(t.tcp_offset_xyz),
-                radius=t.radius,
-            )
-        )
-    else:
-        bend_pt = [t.length, 0.0, 0.0]
-        capsules.append(
-            LinkGeomSpec(
-                name="tool_main_cap",
-                parent_joint_idx=7,
-                p0_local=[0.0, 0.0, 0.0],
-                p1_local=bend_pt,
+                p1_local=split_pt,
                 radius=t.radius,
             )
         )
@@ -289,9 +283,32 @@ def get_link_capsules_local(spec: ManipulatorSpec) -> List[LinkGeomSpec]:
             LinkGeomSpec(
                 name="tool_tip_cap",
                 parent_joint_idx=7,
-                p0_local=bend_pt,
-                p1_local=list(t.tcp_offset_xyz),
-                radius=max(0.015, t.radius * 0.72),
+                p0_local=split_pt,
+                p1_local=tip_end,
+                radius=min(0.012, max(0.009, t.radius * 0.45)),
+            )
+        )
+    else:
+        bend_pt = np.array([t.length, 0.0, 0.0], dtype=np.float64)
+        tip_vec = tcp_arr - bend_pt
+        tip_norm = float(np.linalg.norm(tip_vec))
+        tip_end = (bend_pt + tip_vec * max(0.82, 1.0 - 0.008 / max(1e-4, tip_norm))).tolist()
+        capsules.append(
+            LinkGeomSpec(
+                name="tool_main_cap",
+                parent_joint_idx=7,
+                p0_local=[0.0, 0.0, 0.0],
+                p1_local=bend_pt.tolist(),
+                radius=t.radius,
+            )
+        )
+        capsules.append(
+            LinkGeomSpec(
+                name="tool_tip_cap",
+                parent_joint_idx=7,
+                p0_local=bend_pt.tolist(),
+                p1_local=tip_end,
+                radius=min(0.012, max(0.009, t.radius * 0.45)),
             )
         )
 

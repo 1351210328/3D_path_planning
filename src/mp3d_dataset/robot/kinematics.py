@@ -96,6 +96,15 @@ class RobotKinematics:
         self._cap_p1 = [np.asarray(c.p1_local, dtype=np.float64) for c in self.capsules_local]
         self._cap_r = [float(c.radius) for c in self.capsules_local]
 
+        # 精确计算 J2 肩部枢纽世界位置与真正肩到 TCP 臂展（避免地板底座高度误杀高处车顶深角！）
+        pin.forwardKinematics(self.model, self.data, self.home_q)
+        pin.updateFramePlacements(self.model, self.data)
+        self.shoulder_pos_world = np.asarray(
+            self.data.oMf[self.model.getFrameId("link_2")].translation, dtype=np.float64
+        ).copy()
+        tool_r = float(np.linalg.norm(spec.tool.tcp_offset_xyz))
+        self.shoulder_reach = float(sum(float(np.linalg.norm(o)) for o in spec.joint_origins_xyz[2:]) + tool_r)
+
     def fk_tcp(self, q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """运动学正解（FK）：计算给定关节角 q 的 TCP 6-DoF 位姿 (pos, quat_xyzw)。"""
         q_arr = np.asarray(q, dtype=np.float64)
@@ -187,8 +196,51 @@ class RobotKinematics:
         ok = (p_err < pos_tol * 5.0) and (r_err < rot_tol * 5.0)
         return ok, q, p_err, r_err
 
-    def _heuristic_seeds(self, target_pos: np.ndarray, rng: np.random.Generator, n_extra: int = 8) -> List[np.ndarray]:
-        """构造覆盖肩/肘/腕多象限的启发式种子列表。"""
+    def solve_ik_position_only(
+        self,
+        target_pos: np.ndarray,
+        q_init: np.ndarray,
+        max_iters: int = 24,
+        pos_tol: float = 4e-3,
+        damp: float = 0.04,
+    ) -> Tuple[bool, np.ndarray]:
+        """
+        3-DoF 位置引导最小关节运动 IK（专供窄洞内反向抽臂退洞使用）：
+        仅牵引 TCP 位置穿出孔洞中心，释放腕部姿态自由度使其自然顺直收拢、绝不死卡门框！
+        """
+        q = np.clip(np.asarray(q_init, dtype=np.float64), self.q_min, self.q_max)
+        tgt = np.asarray(target_pos, dtype=np.float64)
+        I3 = np.eye(3, dtype=np.float64)
+        for _ in range(max_iters):
+            pin.forwardKinematics(self.model, self.data, q)
+            pin.updateFramePlacement(self.model, self.data, self.tcp_frame_id)
+            cur_p = self.data.oMf[self.tcp_frame_id].translation
+            err_p = tgt - cur_p
+            pe = float(np.linalg.norm(err_p))
+            if pe < pos_tol:
+                return True, q
+            J = pin.computeFrameJacobian(
+                self.model, self.data, q, self.tcp_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+            )[:3, :]
+            A = J @ J.T + (damp * damp) * I3
+            dq = J.T @ np.linalg.solve(A, err_p)
+            ms = float(np.max(np.abs(dq)))
+            if ms > 0.28:
+                dq *= 0.28 / ms
+            q = np.clip(q + dq, self.q_min, self.q_max)
+        pin.forwardKinematics(self.model, self.data, q)
+        pin.updateFramePlacement(self.model, self.data, self.tcp_frame_id)
+        pe = float(np.linalg.norm(tgt - self.data.oMf[self.tcp_frame_id].translation))
+        return (pe < pos_tol * 2.5), q
+
+    def _heuristic_seeds(
+        self,
+        target_pos: np.ndarray,
+        rng: np.random.Generator,
+        n_extra: int = 8,
+        portal_center: Optional[np.ndarray] = None,
+    ) -> List[np.ndarray]:
+        """构造覆盖肩/肘/腕多象限与穿洞对准方向的启发式种子列表。"""
         base_pos = np.asarray(self.spec.base_position, dtype=np.float64)
         base_R = Rotation.from_quat(self.spec.base_quaternion_xyzw).as_matrix()
         p_local = base_R.T @ (target_pos - base_pos)
@@ -202,6 +254,21 @@ class RobotKinematics:
             np.zeros(6, dtype=np.float64),
             self.home_q.copy(),
         ]
+        # 若指定了目标入洞口中心，加入覆盖肘后高/肘中平/肘前/肘下 × 手腕翻转的穿洞直指初值！
+        if portal_center is not None:
+            pc_local = base_R.T @ (np.asarray(portal_center, dtype=np.float64) - base_pos)
+            yaw_p = float(np.arctan2(pc_local[1], pc_local[0]))
+            portal_seeds = [
+                np.array([yaw_p, -0.32, 0.35, 0.0, 0.15, 0.0]),          # 肘后高、长前臂平直入洞（涂胶黄金姿态！）
+                np.array([yaw_p, 0.02, 0.05, 0.0, 0.15, 0.0]),           # 肘直上、前臂水平穿窗
+                np.array([yaw_p, 0.38, -0.30, 0.0, 0.20, 0.0]),          # 肘略前、前臂上挑顶角
+                np.array([yaw_p, 0.90, -1.15, 0.0, 0.25, 0.0]),          # 肘下垂、前臂斜上穿窗
+                np.array([yaw_p, -0.30, 0.32, np.pi * 0.90, -0.25, np.pi * 0.85]),
+                np.array([yaw_p, 0.05, 0.05, -np.pi * 0.90, -0.25, -np.pi * 0.85]),
+            ]
+            for ps in reversed(portal_seeds):
+                seeds.insert(0, np.clip(ps, self.q_min, self.q_max))
+
         yaw_flip = ((yaw + np.pi + np.pi) % (2.0 * np.pi)) - np.pi
         if self.q_min[0] <= yaw_flip <= self.q_max[0]:
             seeds.append(
@@ -210,7 +277,7 @@ class RobotKinematics:
         for k in range(n_extra):
             q_rand = rng.uniform(self.q_min * 0.82, self.q_max * 0.82)
             if k < n_extra // 2:
-                q_rand[0] = float(np.clip(yaw + rng.uniform(-0.9, 0.9), self.q_min[0], self.q_max[0]))
+                q_rand[0] = float(np.clip(yaw + rng.uniform(-0.85, 0.85), self.q_min[0], self.q_max[0]))
             seeds.append(q_rand)
         return seeds
 
@@ -224,22 +291,19 @@ class RobotKinematics:
         branch_sep_rad: float = 0.45,
         portal_entry_dir: Optional[np.ndarray] = None,
         clearance_score_fn: Optional[Callable[[np.ndarray], float]] = None,
+        portal_center: Optional[np.ndarray] = None,
     ) -> List[np.ndarray]:
         """
         枚举同一 6-DoF 位姿下的多个无碰撞构型分支，并按穿洞前臂对齐度与洞壁净空优劣排序。
-
-        参数：
-            self_collision_fn: 返回 True 表示非法（自碰或撞工件），False 表示合法。
-            portal_entry_dir: 期望入洞方向单位向量（-entry_normal），优先选前臂最顺直穿洞的构型。
         """
-        base_pos = np.asarray(self.spec.base_position, dtype=np.float64)
-        if float(np.linalg.norm(target_pos - base_pos)) > self.spec.approx_reach + 0.16:
+        if float(np.linalg.norm(target_pos - self.shoulder_pos_world)) > self.shoulder_reach + 0.16:
             return []
 
         solutions: List[np.ndarray] = []
-        for seed in self._heuristic_seeds(target_pos, rng, n_extra=6):
+        n_ext = 6 if portal_center is not None else 5
+        for seed in self._heuristic_seeds(target_pos, rng, n_extra=n_ext, portal_center=portal_center):
             ok, q_sol, _, _ = self.solve_ik(
-                target_pos, target_quat_xyzw, q_init=seed, max_iters=38, pos_tol=2e-4, rot_tol=2e-3
+                target_pos, target_quat_xyzw, q_init=seed, max_iters=32, pos_tol=2e-4, rot_tol=2e-3
             )
             if not ok:
                 continue
@@ -247,7 +311,7 @@ class RobotKinematics:
                 continue
             if all(float(np.linalg.norm(q_sol - prev)) > branch_sep_rad for prev in solutions):
                 solutions.append(q_sol)
-                if len(solutions) >= max_branches + 1:
+                if len(solutions) >= max_branches:
                     break
 
         if len(solutions) > 1 and (portal_entry_dir is not None or clearance_score_fn is not None):
@@ -276,6 +340,7 @@ class RobotKinematics:
         max_j123_span_rad: Optional[float] = None,
         portal_entry_dir: Optional[np.ndarray] = None,
         clearance_score_fn: Optional[Callable[[np.ndarray], float]] = None,
+        portal_center: Optional[np.ndarray] = None,
     ) -> List[Tuple[int, int, np.ndarray]]:
         """
         沿 6-DoF 目标路径提取无自碰且无工件碰的连续区间；支持 RCM 前三轴幅度约束。
@@ -287,13 +352,12 @@ class RobotKinematics:
         if L < 2:
             return []
 
-        base_pos = np.asarray(self.spec.base_position, dtype=np.float64)
-        dists = np.linalg.norm(positions - base_pos[None, :], axis=1)
-        if float(np.min(dists)) > self.spec.approx_reach + 0.12:
+        dists = np.linalg.norm(positions - self.shoulder_pos_world[None, :], axis=1)
+        if float(np.min(dists)) > self.shoulder_reach + 0.14:
             return []
 
         anchor_indices = [L // 2, 0, L - 1]
-        if L >= 14:
+        if L >= 18:
             anchor_indices.extend([L // 4, (3 * L) // 4])
         seen_anchors: List[int] = []
         for a in anchor_indices:
@@ -305,9 +369,9 @@ class RobotKinematics:
         full_count = 0
 
         for anchor in seen_anchors:
-            if full_count >= 2:
+            if full_count >= 1:
                 break
-            if dists[anchor] > self.spec.approx_reach + 0.12:
+            if dists[anchor] > self.shoulder_reach + 0.14:
                 continue
             branches = self.solve_ik_multi_branch(
                 positions[anchor],
@@ -317,6 +381,7 @@ class RobotKinematics:
                 max_branches=2,
                 portal_entry_dir=portal_entry_dir,
                 clearance_score_fn=clearance_score_fn,
+                portal_center=portal_center,
             )
             for q_anchor in branches:
                 dup = False

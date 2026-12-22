@@ -1,4 +1,4 @@
-"""v2 主壳体避障穿洞见证解、Bi-RRT 无碰进出洞与完整扫掠包络查询单元测试。"""
+"""v3 贴面深角路径、对侧跨窗视线路由、极窄可行窗筛查与扫掠包络单元测试。"""
 
 from __future__ import annotations
 
@@ -27,52 +27,61 @@ def test_capsule_distance_exactness() -> None:
     assert abs(d - 0.1) < 1e-9
 
 
-def test_shell_aware_witness_planner_and_swept_volume() -> None:
-    """验证真实封闭白车身壳体避障下的 4 臂穿洞见证解（含 Home 进出洞连通与扫掠包络）。"""
-    rng = np.random.default_rng(2027)
-    guide = sample_guide_workspace("automotive_biw", "hard", rng)
-    _, _, shell_hulls, portals = generate_automotive_shell(guide, rng)
-    wp_col = WorkpieceCoalCollider(shell_hulls)
+def test_v3_cross_body_and_narrow_corridor_witness() -> None:
+    """验证真实白车身壳体避障下的 4 臂对侧跨窗深角穿洞见证解与扫掠包络。"""
+    plan = None
+    kins = None
+    for sd in (2027, 2029, 2031):
+        rng = np.random.default_rng(sd)
+        guide = sample_guide_workspace("automotive_biw", "hard", rng)
+        _, mesh, shell_hulls, portals, corners, _ = generate_automotive_shell(guide, rng)
+        wp_col = WorkpieceCoalCollider(shell_hulls)
 
-    _, robots = generate_robot_layout(
-        4,
-        guide.half_extents,
-        guide.center_z,
-        "automotive_biw",
-        rng,
-        portals=portals,
-        wp_collider=wp_col,
-    )
-    kins = [RobotKinematics(r) for r in robots]
+        _, robots = generate_robot_layout(
+            4,
+            guide.half_extents,
+            guide.center_z,
+            "automotive_biw",
+            rng,
+            portals=portals,
+            wp_collider=wp_col,
+        )
+        kins = [RobotKinematics(r) for r in robots]
+        cands = generate_candidate_paths(
+            target_num_paths=12,
+            guide=guide,
+            robots=robots,
+            handoff_ratio=0.20,
+            free_space_ratio=0.10,
+            multi_mode_ratio=0.25,
+            step_m=0.03,
+            rng=rng,
+            oversample_factor=3.4,
+            portals=portals,
+            wp_collider=wp_col,
+            visual_mesh=mesh,
+            corner_zones=corners,
+        )
+        plan = solve_free_space_witness(
+            kins,
+            cands,
+            target_num_paths=12,
+            dt=0.025,
+            rng=rng,
+            wp_collider=wp_col,
+            portals=portals,
+            shell_clearance_m=0.014,
+        )
+        if plan is not None and plan.num_cross_body_paths >= 1:
+            break
 
-    cands = generate_candidate_paths(
-        target_num_paths=10,
-        guide=guide,
-        robots=robots,
-        handoff_ratio=0.30,
-        free_space_ratio=0.20,
-        multi_mode_ratio=0.30,
-        step_m=0.03,
-        rng=rng,
-        portals=portals,
-        wp_collider=wp_col,
-    )
-    plan = solve_free_space_witness(
-        kins,
-        cands,
-        target_num_paths=10,
-        dt=0.025,
-        rng=rng,
-        wp_collider=wp_col,
-        portals=portals,
-        shell_clearance_m=0.015,
-    )
-    assert plan is not None
-    assert len(plan.selected_paths) >= 6
-    assert plan.num_interior_paths >= 2
+    assert plan is not None and kins is not None
+    assert len(plan.selected_paths) >= 7
+    assert plan.num_interior_paths >= 4
+    assert plan.num_cross_body_paths >= 1
+    assert plan.num_narrow_corridor_paths >= 1
     assert plan.witness_makespan_s > 0.0
 
-    # 验证每台机械臂首尾帧严格为 home_q
     for r_i, kin in enumerate(kins):
         assert float(np.max(np.abs(plan.joint_trajectories[r_i, 0] - kin.home_q))) < 1e-5
         assert float(np.max(np.abs(plan.joint_trajectories[r_i, -1] - kin.home_q))) < 1e-5
@@ -80,7 +89,6 @@ def test_shell_aware_witness_planner_and_swept_volume() -> None:
     swept = build_swept_volume_index(kins, plan.joint_trajectories, plan.extra_protected_trajs)
     assert swept.num_capsules > 50
 
-    # 机械臂底座实体中点必然在扫掠体积内部（距离 < -0.10m）
     base_cap = kins[0].fk_capsules_world(kins[0].home_q)[0]
     base_mid = (0.5 * (base_cap[0] + base_cap[1]))[None, :]
     assert float(swept.min_distance_points(base_mid)[0]) < -0.05

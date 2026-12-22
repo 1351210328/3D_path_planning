@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import List
 
 import numpy as np
+import trimesh
 
+from ..paths.surface_seams import SurfaceQueryHelper
 from ..robot.kinematics import RobotKinematics, pose_error
 from ..schema import (
     VerificationSummary,
@@ -241,6 +243,17 @@ def verify_scene_from_disk(
     if makespan <= 0.0:
         reasons.append("witness_makespan 非法")
 
+    # 5. 独立从磁盘视觉网格复核路径贴面距离（mm）与可行走廊存活率统计
+    vis_mesh = trimesh.load(scene_dir / "workpiece_visual.obj", force="mesh")
+    surf_q = SurfaceQueryHelper(vis_mesh, num_samples=10000, seed=101)
+    path_surf_dists_mm: List[float] = []
+    for p in paths:
+        d_s, _, _ = surf_q.nearest_surface(p.positions)
+        path_surf_dists_mm.append(float(np.mean(d_s)) * 1000.0)
+    avg_surf_mm = float(np.mean(path_surf_dists_mm)) if path_surf_dists_mm else 0.0
+    surv_list = [float(a.corridor_survival_rate) for a in assignments]
+    avg_surv = float(np.mean(surv_list)) if surv_list else 1.0
+
     return VerificationSummary(
         passed=(len(reasons) == 0),
         num_frames_checked=frames_checked,
@@ -258,5 +271,7 @@ def verify_scene_from_disk(
         home_to_start_verified=home_to_start_ok,
         avg_j123_work_range_rad=float(np.mean(j123_spans)) if j123_spans else 0.0,
         max_j123_work_range_rad=float(np.max(j123_spans)) if j123_spans else 0.0,
+        avg_path_surface_dist_mm=avg_surf_mm,
+        avg_corridor_survival_rate=avg_surv,
         failure_reasons=reasons,
     )

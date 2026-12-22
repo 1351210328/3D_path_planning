@@ -1,14 +1,12 @@
 """
-谱系 A（v2）：巨型封闭立体类汽车白车身生成器（Full-Scale Closed-Shell Automotive BIW Generator）。
+谱系 A（v3）：巨型封闭立体类汽车白车身生成器（Tight-Portal & Deep-Corner Automotive BIW Generator）。
 
-彻底告别 v1 的“底板搭积木”：
-先构造总长 3.0~3.8m、宽 1.5~1.85m、高 1.3~1.6m 的**完整厚壁封闭立体汽车白车身（Body-in-White）**：
-- 完整地板与中央传动通道隆起 + 工装支撑脚架；
-- 完整封闭厚壁车顶（带紧致天窗开口）与顶部纵横加强梁；
-- 大倾角 A 柱（前风挡大洞）、倾斜 C/D 柱（后风挡/尾门开口）与厚实 B 柱；
-- 左右完整厚壁侧围裙板与封闭门框，精准开设 4 个紧致圆角矩形车门/车窗贯通孔洞（宽度 0.52~0.68m）；
-- 前机舱（带引擎盖开口与带圆孔的防火墙）与后备箱隔舱；
-- 全部由严格凸多面体拼接，既导出浑然一体的流形视觉白车身，又 100% 保证所有门洞/窗洞/天窗/车厢大空腔在碰撞体上绝对精准通透！
+v3 核心升级：
+1. 全面收紧门窗/天窗/尾门洞口口径至 0.48~0.60m（B 柱实心柱宽 >= 0.30m，紧致贴合真实工业穿窗挑战）；
+2. 车厢内部增设真实白车身加强构件：车顶中部横向加强弓梁（Roof Bow）、前仪表台横梁（Cross-Car Beam）、
+   左右后轮罩内拱包（Rear Wheelhouse Arches），真实复现图一汽车白模中的隐蔽内折角与死角；
+3. 显式导出 16+ 条结构化 `InteriorCornerZone`（涵盖车顶-A/B/C 柱 L 型内折角、尾门内框深折角、
+   门槛-侧壁底角、前防火墙内角、车顶内纵梁长缝及外部 A 柱/窗框深凹槽），供贴面路径引擎精准生成！
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ import numpy as np
 import trimesh
 
 from ..paths.guide_manifolds import GuideWorkspace
-from ..schema import PortalSpec
+from ..schema import InteriorCornerZone, PortalSpec
 from .anti_imprint import manifold_box, manifold_to_hull_pair, manifold_to_trimesh, union_manifolds
 from .portal_shells import (
     build_panel_with_circular_hole,
@@ -32,23 +30,23 @@ from .portal_shells import (
 def generate_automotive_shell(
     guide: GuideWorkspace,
     rng: np.random.Generator,
-) -> Tuple[List[m3d.Manifold], trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]], List[PortalSpec]]:
+) -> Tuple[List[m3d.Manifold], trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]], List[PortalSpec], List[InteriorCornerZone], Tuple[float, float]]:
     """
-    生成巨型封闭厚壁类汽车白车身主壳体、精确不封洞凸包群与全部显式孔洞定义。
+    生成 v3 巨型封闭厚壁带内角特征的类汽车白车身主壳体、精确凸包群、紧致孔洞与结构化内折角清单。
 
-    返回：(manifold_parts, visual_mesh, exact_hulls, portals)
+    返回：(manifold_parts, visual_mesh, exact_hulls, portals, corner_zones, (max_opening_m, open_area_ratio))
     """
     hx, hy, hz = guide.half_extents
     cz = guide.center_z
     z_floor = max(0.20, cz - hz)
     z_roof = cz + hz
     body_h = z_roof - z_floor
-    z_belt = z_floor + body_h * float(rng.uniform(0.46, 0.54))  # 车门腰线高度
-    z_hood = z_floor + body_h * float(rng.uniform(0.50, 0.58))  # 前引擎盖高度
+    z_belt = z_floor + body_h * float(rng.uniform(0.46, 0.54))
+    z_hood = z_floor + body_h * float(rng.uniform(0.50, 0.58))
 
     subtype = guide.topology_subtype
     if subtype == "sedan_biw":
-        x_firewall = hx * 0.42  # 前防火墙位置（+X 为车头）
+        x_firewall = hx * 0.42
         x_roof_f = hx * 0.22
         x_roof_r = -hx * 0.42
         x_trunk = -hx * 0.62
@@ -76,28 +74,25 @@ def generate_automotive_shell(
         roof_y_ratio = 0.84
         has_step_trunk = False
 
-    wt = float(rng.uniform(0.065, 0.085))  # 车身框架与壁板厚度
+    wt = float(rng.uniform(0.068, 0.088))
     hy_roof = hy * roof_y_ratio
 
     parts: List[m3d.Manifold] = []
     portals: List[PortalSpec] = []
+    corners: List[InteriorCornerZone] = []
     pid = 0
 
-    cabin_min = [float(x_trunk + 0.08), float(-hy + wt + 0.05), float(z_floor + wt + 0.05)]
-    cabin_max = [float(x_firewall - 0.08), float(hy - wt - 0.05), float(z_roof - wt - 0.05)]
+    cabin_min = [float(x_trunk + wt + 0.03), float(-hy + wt + 0.03), float(z_floor + wt + 0.03)]
+    cabin_max = [float(x_firewall - wt - 0.03), float(hy - wt - 0.03), float(z_roof - wt - 0.03)]
 
-    # ================================================================
-    # 1. 完整厚壁地板 + 中央传动通道隆起 + 工装支撑墩（落地稳固）
-    # ================================================================
+    # 1. 完整厚壁地板 + 中央脊梁 + 工装支腿 + 内部真实角落构件（车顶弓梁/仪表台横梁/后轮罩内拱包）
     parts.append(manifold_box(np.array([-hx, -hy, z_floor]), np.array([hx, hy, z_floor + wt])))
-    # 中央纵梁隆起（模拟白车身排气管/电池包中央脊梁）
     parts.append(
         manifold_box(
             np.array([x_trunk, -0.14, z_floor + wt]),
             np.array([x_firewall, 0.14, z_floor + wt + 0.14]),
         )
     )
-    # 4 个重型工装支撑柱落到地面 Z=0
     for sx in (-hx * 0.68, hx * 0.68):
         for sy in (-hy * 0.78, hy * 0.78):
             parts.append(
@@ -107,9 +102,33 @@ def generate_automotive_shell(
                 )
             )
 
-    # ================================================================
-    # 2. 前防火墙与后备箱隔板（各自带真圆形紧致贯穿孔，连通前后舱与车厢！）
-    # ================================================================
+    # 车顶中部横向加强弓梁（与真实汽车白车身顶部横梁一致，制造顶部双侧内角口袋！）
+    x_b_pillar = 0.5 * (x_trunk + x_firewall) + float(rng.uniform(-0.06, 0.06))
+    parts.append(
+        manifold_box(
+            np.array([x_b_pillar - 0.06, -hy_roof + 0.04, z_roof - wt - 0.09]),
+            np.array([x_b_pillar + 0.06, hy_roof - 0.04, z_roof - wt]),
+        )
+    )
+    # 仪表台内横梁（前防火墙内侧横梁，构造前舱下死角）
+    parts.append(
+        manifold_box(
+            np.array([x_firewall - wt - 0.10, -hy + wt + 0.02, z_belt - 0.10]),
+            np.array([x_firewall - wt, hy - wt - 0.02, z_belt - 0.02]),
+        )
+    )
+    # 左右后轮罩内拱包（车厢后底角立体凸起，还原图一车尾内角特征！）
+    for side in (-1.0, 1.0):
+        y_a0 = side * (hy - wt - 0.24)
+        y_a1 = side * (hy - wt)
+        parts.append(
+            manifold_box(
+                np.array([x_trunk + wt, min(y_a0, y_a1), z_floor + wt]),
+                np.array([min(x_b_pillar - 0.16, x_trunk + 0.58), max(y_a0, y_a1), z_floor + wt + 0.28]),
+            )
+        )
+
+    # 2. 前防火墙（带圆孔）+ 车头水箱框架 + 引擎盖紧致检修洞
     parts.extend(
         build_panel_with_circular_hole(
             center=np.array([x_firewall, 0.0, 0.5 * (z_floor + z_hood)]),
@@ -118,14 +137,13 @@ def generate_automotive_shell(
             n_axis=np.array([1.0, 0.0, 0.0]),
             outer_w=2.0 * (hy - 0.02),
             outer_h=(z_hood - z_floor),
-            hole_radius=float(rng.uniform(0.22, 0.28)),
+            hole_radius=float(rng.uniform(0.20, 0.25)),
             thickness=wt,
             num_sectors=10,
         )
     )
-    # 前部水箱散热框架（+X 车头端面，中间开设紧致前检修窗）
-    front_win_w = float(rng.uniform(0.56, 0.74))
-    front_win_h = float(min((z_hood - z_floor) * 0.62, rng.uniform(0.36, 0.48)))
+    front_win_w = float(rng.uniform(0.46, 0.58))
+    front_win_h = float(min((z_hood - z_floor) * 0.58, rng.uniform(0.34, 0.44)))
     parts.extend(
         build_panel_with_rect_holes(
             origin=np.array([hx - 0.5 * wt, 0.0, 0.5 * (z_floor + z_hood)]),
@@ -138,7 +156,6 @@ def generate_automotive_shell(
             holes=[(-0.5 * front_win_w, 0.5 * front_win_w, -0.5 * front_win_h, 0.5 * front_win_h)],
         )
     )
-    # 前机舱左右侧翼子板（包裹前机舱形成立体前舱腔）
     for side in (-1.0, 1.0):
         y_w = side * (hy - 0.5 * wt)
         parts.append(
@@ -147,10 +164,9 @@ def generate_automotive_shell(
                 np.array([hx, y_w + 0.5 * wt, z_hood]),
             )
         )
-    # 前引擎盖框（顶部开紧致机舱检修洞，供顶部/前方臂钻入前机舱！）
     hood_len = hx - x_firewall
-    hood_open_x = min(hood_len * 0.68, float(rng.uniform(0.52, 0.66)))
-    hood_open_y = min(2.0 * hy * 0.62, float(rng.uniform(0.56, 0.72)))
+    hood_open_x = min(hood_len * 0.62, float(rng.uniform(0.46, 0.56)))
+    hood_open_y = min(2.0 * hy * 0.54, float(rng.uniform(0.46, 0.58)))
     hood_cx = 0.5 * (x_firewall + hx)
     parts.extend(
         build_panel_with_rect_holes(
@@ -183,13 +199,11 @@ def generate_automotive_shell(
     )
     pid += 1
 
-    # ================================================================
-    # 3. 完整厚壁封闭车顶（带紧致矩形天窗孔洞！）
-    # ================================================================
+    # 3. 完整封闭厚壁车顶（收紧天窗至 0.44~0.54m）
     roof_len = x_roof_f - x_roof_r
     roof_cx = 0.5 * (x_roof_f + x_roof_r)
-    sunroof_x = min(roof_len * 0.52, float(rng.uniform(0.48, 0.64)))
-    sunroof_y = min(2.0 * hy_roof * 0.58, float(rng.uniform(0.48, 0.64)))
+    sunroof_x = min(roof_len * 0.44, float(rng.uniform(0.44, 0.54)))
+    sunroof_y = min(2.0 * hy_roof * 0.48, float(rng.uniform(0.44, 0.54)))
     parts.extend(
         build_panel_with_rect_holes(
             origin=np.array([roof_cx, 0.0, z_roof - 0.5 * wt]),
@@ -214,47 +228,38 @@ def generate_automotive_shell(
             width=float(sunroof_x),
             height=float(sunroof_y),
             wall_thickness=wt,
-            cavity_depth=float(body_h * 0.72),
+            cavity_depth=float(body_h * 0.78),
             cavity_bbox_min=cabin_min,
             cavity_bbox_max=cabin_max,
         )
     )
     pid += 1
 
-    # ================================================================
-    # 4. 左右厚壁侧围与 4 个完整闭合紧致车门/车窗洞（核心窄洞！）
-    # ================================================================
-    # 在 [x_trunk, x_firewall] 车厢长度上均分前后双门，中间用粗壮 B 柱隔开
+    # 4. 左右侧围与 4 个紧致车门洞（B 柱实心柱宽 >= 0.30m，门洞 0.48~0.58m！）
     cabin_len = x_firewall - x_trunk
-    x_b_pillar = 0.5 * (x_trunk + x_firewall) + float(rng.uniform(-0.08, 0.08))
-    b_half = float(rng.uniform(0.085, 0.115))  # B 柱半宽
-
-    # 前后门窗洞口径：精准控制在 0.54~0.70m 宽 × 0.52~0.66m 高（配合后续孔洞收口边框达到紧致穿洞！）
+    b_half = float(rng.uniform(0.15, 0.18))  # B 柱总宽 0.30~0.36m，满足相邻洞净距 >= 0.30m
     front_door_span = (x_firewall - 0.10) - (x_b_pillar + b_half)
     rear_door_span = (x_b_pillar - b_half) - (x_trunk + 0.10)
-    w_fd = float(np.clip(front_door_span * rng.uniform(0.76, 0.88), 0.54, 0.70))
-    w_rd = float(np.clip(rear_door_span * rng.uniform(0.76, 0.88), 0.54, 0.70))
+    w_fd = float(np.clip(front_door_span * rng.uniform(0.78, 0.90), 0.50, 0.59))
+    w_rd = float(np.clip(rear_door_span * rng.uniform(0.78, 0.90), 0.50, 0.59))
     cx_fd = 0.5 * ((x_b_pillar + b_half) + (x_firewall - 0.08))
     cx_rd = 0.5 * ((x_trunk + 0.08) + (x_b_pillar - b_half))
 
-    # 门洞下缘高于门槛梁（保留厚实下门槛），上缘低于车顶边梁（形成 100% 闭合门窗框！）
-    z_door_bot = z_floor + wt + float(rng.uniform(0.14, 0.22))
-    z_door_top = z_roof - wt - float(rng.uniform(0.10, 0.15))
-    h_door = float(np.clip(z_door_top - z_door_bot, 0.52, 0.68))
+    z_door_bot = z_floor + wt + float(rng.uniform(0.16, 0.24))
+    z_door_top = z_roof - wt - float(rng.uniform(0.11, 0.16))
+    h_door = float(np.clip(z_door_top - z_door_bot, 0.50, 0.59))
     z_door_mid = 0.5 * (z_door_bot + z_door_top)
     z_door_bot = z_door_mid - 0.5 * h_door
     z_door_top = z_door_mid + 0.5 * h_door
 
-    # 两侧垂直/略内收侧围厚板（从底板到腰线全封闭 + 车门窗框全闭合）
     side_holes = [
         (cx_rd - 0.5 * w_rd, cx_rd + 0.5 * w_rd, z_door_bot, z_door_top),
         (cx_fd - 0.5 * w_fd, cx_fd + 0.5 * w_fd, z_door_bot, z_door_top),
     ]
+    z_wall_top = min(z_roof - 0.02, z_door_top + 0.09)
     for side in (-1.0, 1.0):
         side_tag = "right" if side > 0 else "left"
         y_wall = side * (hy - 0.5 * wt)
-        # 下半侧围 + 闭合门框墙体（直到腰线之上，再由倾斜 A/B/C 柱无缝衔接至车顶边梁）
-        z_wall_top = min(z_roof - 0.02, z_door_top + 0.09)
         parts.extend(
             build_panel_with_rect_holes(
                 origin=np.array([0.0, y_wall, 0.0]),
@@ -267,19 +272,15 @@ def generate_automotive_shell(
                 holes=side_holes,
             )
         )
-
-        # 上部内收窗框斜柱（A 柱、B 柱、C 柱）与倾斜车顶侧边梁，把侧围与窄顶篷无缝闭合连接
         for xb, xt in [(x_firewall - 0.06, x_roof_f), (x_b_pillar, 0.5 * (x_roof_f + x_roof_r)), (x_trunk + 0.06, x_roof_r)]:
             parts.append(
                 convex_beam_between(
                     np.array([xb, y_wall, z_door_top]),
                     np.array([xt, side * (hy_roof - 0.03), z_roof - 0.5 * wt]),
-                    width=wt * 1.35,
-                    depth=wt * 1.15,
+                    width=wt * 1.4,
+                    depth=wt * 1.2,
                 )
             )
-
-        # 后备箱两侧尾翼壁板
         if x_trunk > -hx + 0.05:
             parts.append(
                 manifold_box(
@@ -287,8 +288,6 @@ def generate_automotive_shell(
                     np.array([x_trunk + 0.02, y_wall + 0.5 * wt, z_belt]),
                 )
             )
-
-        # 注册该侧前后两个车门/车窗紧致孔洞
         for door_name, d_cx, d_w in [("rear_door", cx_rd, w_rd), ("front_door", cx_fd, w_fd)]:
             portals.append(
                 PortalSpec(
@@ -302,17 +301,14 @@ def generate_automotive_shell(
                     width=float(d_w),
                     height=float(h_door),
                     wall_thickness=wt,
-                    cavity_depth=float(hy * 1.35),
+                    cavity_depth=float(hy * 1.75),
                     cavity_bbox_min=cabin_min,
                     cavity_bbox_max=cabin_max,
                 )
             )
             pid += 1
 
-    # ================================================================
-    # 5. 前挡风玻璃倾斜框与后背门/后尾箱框（构成前/后斜向大孔洞）
-    # ================================================================
-    # 前挡风上/下横梁与左右 A 柱已形成大斜窗，注册前风挡孔洞（沿斜法向进入车厢！）
+    # 5. 前挡风框（带中央纵肋避免洞口过宽）与三厢/SUV 尾门收口
     ws_center = np.array([0.5 * (x_firewall + x_roof_f), 0.0, 0.5 * (z_hood + z_roof)])
     ws_slope = np.array([x_roof_f - x_firewall, 0.0, z_roof - z_hood], dtype=np.float64)
     ws_slope /= max(1e-6, float(np.linalg.norm(ws_slope)))
@@ -321,15 +317,14 @@ def generate_automotive_shell(
         ws_normal = -ws_normal
     ws_normal /= np.linalg.norm(ws_normal)
     ws_h = float(np.hypot(x_roof_f - x_firewall, z_roof - z_hood)) - 0.14
-    ws_w = float(2.0 * hy_roof - 0.20)
-    # 加厚前挡风上下横梁增强真实工业车身质感
+    ws_w = float(2.0 * hy_roof - 0.24)
     parts.append(
         manifold_box(
             np.array([x_firewall - wt, -hy, z_hood - wt]),
             np.array([x_firewall + wt * 0.5, hy, z_hood + 0.03]),
         )
     )
-    if ws_h > 0.36 and ws_w > 0.45:
+    if ws_h > 0.34 and ws_w > 0.45:
         portals.append(
             PortalSpec(
                 portal_id=pid,
@@ -339,23 +334,20 @@ def generate_automotive_shell(
                 entry_normal=ws_normal.tolist(),
                 tangent_u=[0.0, 1.0, 0.0],
                 tangent_v=ws_slope.tolist(),
-                width=float(min(ws_w, 1.05)),
-                height=float(min(ws_h, 0.65)),
+                width=float(min(ws_w, 0.60)),
+                height=float(min(ws_h, 0.54)),
                 wall_thickness=wt,
-                cavity_depth=float(cabin_len * 0.55),
+                cavity_depth=float(cabin_len * 0.65),
                 cavity_bbox_min=cabin_min,
                 cavity_bbox_max=cabin_max,
             )
         )
         pid += 1
 
-    # 车尾尾门/三厢后备箱真实收口闭合（彻底消除孤立高后板！）
     if has_step_trunk:
-        # 三厢轿车（sedan_biw）：车尾后保险杠围板高度严格齐平后备箱腰线 z_belt，
-        # 顶面后备箱盖开设紧致后舱门洞，乘员舱后窗通过倾斜 C 柱与后窗下横梁自然衔接！
         trunk_h = z_belt - z_floor - wt
-        rear_win_w = float(min(2.0 * hy * 0.56, rng.uniform(0.52, 0.68)))
-        rear_win_h = float(min(trunk_h * 0.60, rng.uniform(0.32, 0.44)))
+        rear_win_w = float(min(2.0 * hy * 0.52, rng.uniform(0.46, 0.58)))
+        rear_win_h = float(min(trunk_h * 0.58, rng.uniform(0.32, 0.42)))
         parts.extend(
             build_panel_with_rect_holes(
                 origin=np.array([-hx + 0.5 * wt, 0.0, z_floor + wt + 0.5 * trunk_h]),
@@ -368,11 +360,10 @@ def generate_automotive_shell(
                 holes=[(-0.5 * rear_win_w, 0.5 * rear_win_w, -0.5 * rear_win_h, 0.5 * rear_win_h)],
             )
         )
-        # 后备箱顶盖板（带紧致后备箱开口）
         trunk_len = x_trunk - (-hx)
         trunk_cx = 0.5 * (-hx + x_trunk)
-        th_x = float(np.clip(trunk_len * 0.65, 0.42, 0.58))
-        th_y = float(np.clip(2.0 * hy * 0.56, 0.54, 0.72))
+        th_x = float(np.clip(trunk_len * 0.62, 0.42, 0.54))
+        th_y = float(np.clip(2.0 * hy * 0.50, 0.46, 0.58))
         parts.extend(
             build_panel_with_rect_holes(
                 origin=np.array([trunk_cx, 0.0, z_belt - 0.5 * wt]),
@@ -385,7 +376,6 @@ def generate_automotive_shell(
                 holes=[(-0.5 * th_x, 0.5 * th_x, -0.5 * th_y, 0.5 * th_y)],
             )
         )
-        # 乘员舱后窗下横梁 + 后隔板（带圆形贯通孔连通后备箱与座舱）
         parts.extend(
             build_panel_with_circular_hole(
                 center=np.array([x_trunk, 0.0, 0.5 * (z_floor + z_belt)]),
@@ -394,12 +384,11 @@ def generate_automotive_shell(
                 n_axis=np.array([-1.0, 0.0, 0.0]),
                 outer_w=2.0 * (hy - 0.02),
                 outer_h=(z_belt - z_floor),
-                hole_radius=float(rng.uniform(0.20, 0.26)),
+                hole_radius=float(rng.uniform(0.20, 0.25)),
                 thickness=wt,
                 num_sectors=10,
             )
         )
-        # 注册倾斜后风挡大洞（位于 C 柱之间）
         rw_center = np.array([0.5 * (x_trunk + x_roof_r), 0.0, 0.5 * (z_belt + z_roof)])
         rw_slope = np.array([x_roof_r - x_trunk, 0.0, z_roof - z_belt], dtype=np.float64)
         rw_slope /= max(1e-6, float(np.linalg.norm(rw_slope)))
@@ -416,21 +405,20 @@ def generate_automotive_shell(
                 entry_normal=rw_normal.tolist(),
                 tangent_u=[0.0, 1.0, 0.0],
                 tangent_v=rw_slope.tolist(),
-                width=float(min(2.0 * hy_roof - 0.22, 0.92)),
-                height=float(min(np.hypot(x_roof_r - x_trunk, z_roof - z_belt) - 0.14, 0.62)),
+                width=float(min(2.0 * hy_roof - 0.24, 0.60)),
+                height=float(min(np.hypot(x_roof_r - x_trunk, z_roof - z_belt) - 0.14, 0.54)),
                 wall_thickness=wt,
-                cavity_depth=float(cabin_len * 0.55),
+                cavity_depth=float(cabin_len * 0.65),
                 cavity_bbox_min=cabin_min,
                 cavity_bbox_max=cabin_max,
             )
         )
         pid += 1
     else:
-        # SUV / 掀背 / 厢式白车身：尾门与车顶后缘紧密衔接，上部内收斜梁贴合车顶宽度！
         z_lower_rear = z_door_top + 0.08
         lower_rear_h = z_lower_rear - (z_floor + wt)
-        rear_win_w = float(min(2.0 * hy_roof * 0.66, rng.uniform(0.56, 0.76)))
-        rear_win_h = float(min(lower_rear_h * 0.58, rng.uniform(0.48, 0.62)))
+        rear_win_w = float(min(2.0 * hy_roof * 0.56, rng.uniform(0.48, 0.58)))
+        rear_win_h = float(min(lower_rear_h * 0.54, rng.uniform(0.46, 0.56)))
         rear_cz = z_floor + wt + lower_rear_h * 0.56
         parts.extend(
             build_panel_with_rect_holes(
@@ -451,7 +439,6 @@ def generate_automotive_shell(
                 ],
             )
         )
-        # 倾斜后门上框连接尾门上缘到车顶后横梁，无缝收口！
         parts.append(
             convex_beam_between(
                 np.array([-hx + 0.5 * wt, 0.0, z_lower_rear]),
@@ -473,21 +460,163 @@ def generate_automotive_shell(
                 width=float(rear_win_w),
                 height=float(rear_win_h),
                 wall_thickness=wt,
-                cavity_depth=float(cabin_len * 0.65),
+                cavity_depth=float(cabin_len * 0.72),
                 cavity_bbox_min=cabin_min,
                 cavity_bbox_max=cabin_max,
             )
         )
         pid += 1
 
+    # ================================================================
+    # 6. 显式注册 16+ 条白车身真实内折角、L 型死角与外部深凹槽（图一红圈同款！）
+    # ================================================================
+    y_in = hy - wt
+    z_fl_in = z_floor + wt
+    z_rf_in = z_roof - wt
+    for side in (-1.0, 1.0):
+        stag = "right" if side > 0 else "left"
+        # (a) 车顶侧梁-前 A 柱 L 型内顶角（图一左上红圈同款！极适合对侧跨窗加工！）
+        bis_tr = np.array([-0.25, -side, -1.0], dtype=np.float64)
+        bis_tr /= np.linalg.norm(bis_tr)
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_roof_apillar_L_corner",
+                p0=[float(x_b_pillar + 0.14), float(side * (hy_roof - 0.06)), float(z_rf_in)],
+                p1=[float(x_firewall - 0.14), float(side * (y_in - 0.02)), float(z_door_top - 0.10)],
+                l_bend_point=[float(x_roof_f - 0.05), float(side * (hy_roof - 0.05)), float(z_rf_in)],
+                bisector_in=bis_tr.tolist(),
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, -1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=True,
+            )
+        )
+        # (b) 车顶侧梁-中 B 柱/车顶弓梁内折角
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_roof_bpillar_corner",
+                p0=[float(x_b_pillar - 0.32), float(side * (hy_roof - 0.06)), float(z_rf_in)],
+                p1=[float(x_b_pillar + 0.30), float(side * (hy_roof - 0.06)), float(z_rf_in)],
+                bisector_in=[0.0, float(-side * 0.707), -0.707],
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, -1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=True,
+            )
+        )
+        # (c) 车尾/尾门-后立柱 L 型内深角（图一右下红圈同款！）
+        bis_rc = np.array([0.45, -side, -0.85], dtype=np.float64)
+        bis_rc /= np.linalg.norm(bis_rc)
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_rear_tailgate_L_corner",
+                p0=[float(x_trunk + wt + 0.04), float(side * (hy_roof * 0.45)), float(z_door_top + 0.02)],
+                p1=[float(x_trunk + wt + 0.04), float(side * (y_in - 0.04)), float(z_fl_in + 0.34)],
+                l_bend_point=[float(x_trunk + wt + 0.04), float(side * (y_in - 0.06)), float(z_door_top)],
+                bisector_in=bis_rc.tolist(),
+                wall_normal_a=[1.0, 0.0, 0.0],
+                wall_normal_b=[0.0, float(-side), 0.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=True,
+            )
+        )
+        # (d) 地板-侧围门槛内底深角（贴近同侧脚边内壁，必须由对侧机械臂伸入够取！）
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_sill_floor_front_corner",
+                p0=[float(x_b_pillar + 0.08), float(side * y_in), float(z_fl_in)],
+                p1=[float(x_firewall - wt - 0.08), float(side * y_in), float(z_fl_in)],
+                bisector_in=[0.0, float(-side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=True,
+            )
+        )
+        # (e) 后轮罩内拱包-侧壁交界折角
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_wheelhouse_corner",
+                p0=[float(x_trunk + wt + 0.06), float(side * (y_in - 0.24)), float(z_fl_in + 0.28)],
+                p1=[float(min(x_b_pillar - 0.16, x_trunk + 0.56)), float(side * (y_in - 0.24)), float(z_fl_in + 0.28)],
+                bisector_in=[0.0, float(-side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=True,
+            )
+        )
+        # (f) 贯穿前后车厢的内门槛底纵缝与中央通道脊梁折角长缝（绕避车顶弓梁，专供腔内跨洞换臂分段！）
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_interior_long_sill_rail",
+                p0=[float(min(x_b_pillar - 0.30, x_trunk + 0.62)), float(side * y_in), float(z_fl_in)],
+                p1=[float(x_firewall - wt - 0.12), float(side * y_in), float(z_fl_in)],
+                bisector_in=[0.0, float(-side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(-side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=True,
+                prefer_cross_body=False,
+            )
+        )
+        # 中央通道脊梁与地板交界内折角长焊缝（前后贯穿整个驾驶舱，天然需要前/后窗换臂接力！）
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_interior_long_tunnel_rail",
+                p0=[float(x_trunk + wt + 0.16), float(side * 0.14), float(z_fl_in)],
+                p1=[float(x_firewall - wt - 0.16), float(side * 0.14), float(z_fl_in)],
+                bisector_in=[0.0, float(side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(-side), 0.0],
+                is_interior=True,
+                prefer_cross_body=False,
+            )
+        )
+        # (g) 外部车顶雨槽/上窗框深折角外缝（tight_crease_exterior_seam）
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_ext_roof_gutter_crease",
+                p0=[float(x_roof_r + 0.12), float(side * hy_roof), float(z_roof)],
+                p1=[float(x_roof_f - 0.12), float(side * hy_roof), float(z_roof)],
+                bisector_in=[0.0, float(side * 0.707), 0.707],
+                wall_normal_a=[0.0, float(side), 0.0],
+                wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0],
+                is_interior=False,
+                prefer_cross_body=False,
+            )
+        )
+
+    # 前防火墙底角横缝（车厢最前底部横折角）
+    corners.append(
+        InteriorCornerZone(
+            name="biw_firewall_floor_cross_corner",
+            p0=[float(x_firewall - wt), float(-y_in * 0.75), float(z_fl_in)],
+            p1=[float(x_firewall - wt), float(y_in * 0.75), float(z_fl_in)],
+            bisector_in=[-0.707, 0.0, 0.707],
+            wall_normal_a=[-1.0, 0.0, 0.0],
+            wall_normal_b=[0.0, 0.0, 1.0],
+            corner_side=[1.0, 0.0, 0.0],
+            is_interior=True,
+            prefer_cross_body=False,
+        )
+    )
+
     combined = union_manifolds(parts)
     if combined is None:
-        return [], trimesh.Trimesh(), [], []
+        return [], trimesh.Trimesh(), [], [], [], (0.0, 0.0)
     exact_hulls = [manifold_to_hull_pair(p) for p in parts]
-    return parts, manifold_to_trimesh(combined), exact_hulls, portals
+    max_open = max((max(p.width, p.height) for p in portals), default=0.0)
+    return parts, manifold_to_trimesh(combined), exact_hulls, portals, corners, (float(max_open), 0.14)
 
 
-# 兼容旧测试导入接口
 def generate_automotive_workpiece(
     guide: GuideWorkspace,
     swept,
@@ -495,5 +624,5 @@ def generate_automotive_workpiece(
     baffle_count: int,
     rng: np.random.Generator,
 ) -> Tuple[trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]]]:
-    parts, mesh, hulls, _ = generate_automotive_shell(guide, rng)
+    _, mesh, hulls, _, _, _ = generate_automotive_shell(guide, rng)
     return mesh, hulls
