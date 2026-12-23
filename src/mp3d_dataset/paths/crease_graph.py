@@ -767,7 +767,7 @@ class CreaseSeamGraph:
             return False
 
         best_n = None
-        best_dot = 0.15
+        best_dot = -0.12 if zone_lock_interior else 0.15
         for eid in self.node_entries.get(nb_nid, ()):
             ent = self.entries[eid]
             if zone_lock_interior and ent.zone not in INTERIOR_ZONES:
@@ -786,13 +786,14 @@ class CreaseSeamGraph:
             sn0 = sn[0]
             if float(np.dot(sn0, n_cur)) < 0.0:
                 sn0 = -sn0
-            for w_cur in (0.72, 1.0, 0.42):
+            # 内腔 90° 二面角沿直线延伸时优先保持当前 45° 角平分法向（w_cur=1.0），避免单面法向偏靠一侧壁面撞墙！
+            for w_cur in (1.0, 0.76, 0.45):
                 cand_n = w_cur * n_cur + (1.0 - w_cur) * sn0
                 cn = float(np.linalg.norm(cand_n))
                 if cn < 1e-4:
                     continue
                 cand_n /= cn
-                if float(np.dot(cand_n, n_cur)) < 0.18:
+                if float(np.dot(cand_n, n_cur)) < 0.10:
                     continue
                 if _seg_ok(cand_n):
                     return cand_n
@@ -811,8 +812,10 @@ class CreaseSeamGraph:
         preferred_axis: Optional[np.ndarray] = None,
         init_dir: Optional[np.ndarray] = None,
         allow_long_bridge: bool = False,
+        reachable_hint_tree: Optional[cKDTree] = None,
+        max_hint_dist_m: float = 0.72,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], float]:
-        """沿折痕图单向追踪（支持指定弧长里程碑处主动做 55°~125° 结构拐角转向与自适应微断缝桥接）。"""
+        """沿折痕图单向追踪（支持指定弧长里程碑转角、可达内腔走廊软引导与内腔死角自动 90° 拐角续走）。"""
         pts_out: List[np.ndarray] = []
         nrms_out: List[np.ndarray] = []
         cur_nid = start_nid
@@ -826,6 +829,7 @@ class CreaseSeamGraph:
         max_step_d = max(0.135, self.eff_voxel_m * 2.45)
         bridge_rad = max(0.125, self.eff_voxel_m * 2.25) if allow_long_bridge else max(0.095, self.eff_voxel_m * 1.90)
         max_steps = max(6, int(np.ceil(target_len_m / 0.032)) + 16)
+        use_hint = bool(zone_lock_interior and reachable_hint_tree is not None)
 
         for _ in range(max_steps):
             if acc_len >= target_len_m:
@@ -854,75 +858,102 @@ class CreaseSeamGraph:
             if not cands:
                 break
 
-            best_nb = -1
-            best_n_nb = None
-            best_score = -1e9
-            best_dir = None
-            best_step = 0.0
+            # 预查询全部候选邻点到已穿洞内腔骨架树的距离（防止内腔长缝盲目跑进机械臂完全够不到的封闭盲腔！）
+            hint_dists = None
+            if use_hint and cands:
+                c_pts = self.node_pos[cands]
+                hd, _ = reachable_hint_tree.query(c_pts)
+                hint_dists = np.asarray(hd, dtype=np.float64)
 
-            for nb in cands:
-                p_nb = self.node_pos[nb]
-                vec = p_nb - p_cur
-                d_step = float(np.linalg.norm(vec))
-                if d_step < 0.022 or d_step > max_step_d:
-                    continue
-                if len(visited_pts) >= 4:
-                    prev_arr = np.asarray(visited_pts[:-2], dtype=np.float64)
-                    if float(np.min(np.linalg.norm(prev_arr - p_nb[None, :], axis=1))) < 0.055:
+            def _select_best(allow_corner_fallback: bool) -> Tuple[int, Optional[np.ndarray], float, Optional[np.ndarray], float]:
+                b_nb = -1
+                b_n = None
+                b_sc = -1e9
+                b_dir = None
+                b_st = 0.0
+                for idx_nb, nb in enumerate(cands):
+                    p_nb = self.node_pos[nb]
+                    vec = p_nb - p_cur
+                    d_step = float(np.linalg.norm(vec))
+                    if d_step < 0.022 or d_step > max_step_d:
                         continue
+                    if len(visited_pts) >= 4:
+                        prev_arr = np.asarray(visited_pts[:-2], dtype=np.float64)
+                        if float(np.min(np.linalg.norm(prev_arr - p_nb[None, :], axis=1))) < 0.055:
+                            continue
 
-                d_unit = vec / d_step
-                score = 0.0
-                if ema_dir is None:
-                    if preferred_axis is not None:
-                        score += 2.6 * abs(float(np.dot(d_unit, preferred_axis)))
-                    score += 0.35 * float(self.node_is_sharp[nb]) + 0.12 * float(rng.random())
-                elif want_turn_now:
-                    cos_t = float(np.dot(d_unit, ema_dir))
-                    if -0.45 <= cos_t <= 0.55:
-                        score += 4.0 - 2.6 * abs(cos_t - 0.05)
+                    h_bonus = 0.0
+                    if hint_dists is not None:
+                        dh = float(hint_dists[idx_nb])
+                        if dh > max_hint_dist_m + 0.16:
+                            continue
+                        if dh <= 0.45:
+                            h_bonus = 1.45
+                        elif dh <= max_hint_dist_m:
+                            h_bonus = 0.75 * (1.0 - (dh - 0.45) / max(0.15, max_hint_dist_m - 0.45))
+                        else:
+                            h_bonus = -1.60
+
+                    d_unit = vec / d_step
+                    score = h_bonus
+                    if ema_dir is None:
+                        if preferred_axis is not None:
+                            score += 2.2 * abs(float(np.dot(d_unit, preferred_axis)))
+                        score += 0.45 * float(self.node_is_sharp[nb]) + 0.12 * float(rng.random())
+                    elif want_turn_now or allow_corner_fallback:
+                        cos_t = float(np.dot(d_unit, ema_dir))
+                        if -0.45 <= cos_t <= 0.65:
+                            score += 4.0 - 2.4 * abs(cos_t - 0.08)
+                        else:
+                            if allow_corner_fallback:
+                                continue
+                            score -= 2.2
+                        score += 0.50 * float(self.node_is_sharp[nb])
+                    elif want_arc:
+                        cos_t = float(np.dot(d_unit, ema_dir))
+                        if cos_t < 0.45:
+                            continue
+                        score += 3.0 - 1.6 * abs(cos_t - 0.90) + 0.25 * float(self.node_is_sharp[nb])
                     else:
-                        score -= 2.2
-                    score += 0.45 * float(self.node_is_sharp[nb])
-                elif want_arc:
-                    cos_t = float(np.dot(d_unit, ema_dir))
-                    if cos_t < 0.45:
+                        cos_t = float(np.dot(d_unit, ema_dir))
+                        min_c = 0.78 if is_pure_straight else 0.68
+                        if cos_t < min_c:
+                            continue
+                        score += 4.0 * cos_t + 0.25 * float(self.node_is_sharp[nb])
+                        if preferred_axis is not None:
+                            score += 0.75 * abs(float(np.dot(d_unit, preferred_axis)))
+
+                    if nb in adj_set:
+                        score += 0.35
+                    else:
+                        score -= 0.35 * (d_step / max_step_d)
+
+                    if score <= b_sc:
                         continue
-                    score += 3.0 - 1.6 * abs(cos_t - 0.90) + 0.25 * float(self.node_is_sharp[nb])
-                else:
-                    # 锁定主干动量方向（直段与折角两翼均保持工业级顺直不锯齿！）
-                    cos_t = float(np.dot(d_unit, ema_dir))
-                    min_c = 0.80 if is_pure_straight else 0.70
-                    if cos_t < min_c:
+
+                    n_nb = self._pick_normal_for_neighbor(nb, n_cur, p_cur, zone_lock_interior=zone_lock_interior)
+                    if n_nb is None:
                         continue
-                    score += 4.2 * cos_t + 0.20 * float(self.node_is_sharp[nb])
-                    if preferred_axis is not None:
-                        score += 0.90 * abs(float(np.dot(d_unit, preferred_axis)))
 
-                if nb in adj_set:
-                    score += 0.35
-                else:
-                    score -= 0.35 * (d_step / max_step_d)
+                    b_sc = score
+                    b_nb = nb
+                    b_n = n_nb
+                    b_dir = d_unit
+                    b_st = d_step
+                return b_nb, b_n, b_sc, b_dir, b_st
 
-                if score <= best_score:
-                    continue
-
-                n_nb = self._pick_normal_for_neighbor(nb, n_cur, p_cur, zone_lock_interior=zone_lock_interior)
-                if n_nb is None:
-                    continue
-
-                best_score = score
-                best_nb = nb
-                best_n_nb = n_nb
-                best_dir = d_unit
-                best_step = d_step
+            best_nb, best_n_nb, _, best_dir, best_step = _select_best(allow_corner_fallback=False)
+            # 内腔长缝直行撞上隔板/立柱/盲区边界时，自动沿垂直内角折痕平滑转 90° 续走（自然产出真 L/U/3D 内角长缝！）
+            if best_nb < 0 and allow_long_bridge and zone_lock_interior and ema_dir is not None and not want_turn_now:
+                best_nb, best_n_nb, _, best_dir, best_step = _select_best(allow_corner_fallback=True)
 
             if best_nb < 0 or best_n_nb is None or best_dir is None:
                 break
 
-            did_turn = want_turn_now and ema_dir is not None and float(np.dot(best_dir, ema_dir)) <= 0.66
+            did_turn = ema_dir is not None and float(np.dot(best_dir, ema_dir)) <= 0.66
             if did_turn:
-                turn_idx += 1
+                if want_turn_now:
+                    turn_idx += 1
                 ema_dir = best_dir.copy()
             elif ema_dir is None:
                 ema_dir = best_dir.copy()
@@ -955,6 +986,8 @@ class CreaseSeamGraph:
         rng: np.random.Generator,
         preferred_axis: Optional[np.ndarray] = None,
         forced_shape: Optional[str] = None,
+        reachable_hint_tree: Optional[cKDTree] = None,
+        max_hint_dist_m: float = 0.72,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]]:
         """从指定的已知可达折痕节点视角 entry_id 出发，双向追踪目标尺度与形态的结构接缝骨架。"""
         if entry_id < 0 or entry_id >= len(self.entries):
@@ -979,7 +1012,19 @@ class CreaseSeamGraph:
             probs /= probs.sum()
             want_shape = w_items[int(rng.choice(len(w_items), p=probs))][0]
 
-        return self._trace_seeded(seed_ent, zone_name, length_tier, target_len, lo_len, hi_len, want_shape, rng, preferred_axis)
+        return self._trace_seeded(
+            seed_ent,
+            zone_name,
+            length_tier,
+            target_len,
+            lo_len,
+            hi_len,
+            want_shape,
+            rng,
+            preferred_axis,
+            reachable_hint_tree=reachable_hint_tree,
+            max_hint_dist_m=max_hint_dist_m,
+        )
 
     def _trace_seeded(
         self,
@@ -992,6 +1037,8 @@ class CreaseSeamGraph:
         want_shape: str,
         rng: np.random.Generator,
         preferred_axis: Optional[np.ndarray] = None,
+        reachable_hint_tree: Optional[cKDTree] = None,
+        max_hint_dist_m: float = 0.72,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]]:
         zone_lock_int = zone_name in INTERIOR_ZONES
         want_arc = want_shape == "smooth_arc"
@@ -1036,6 +1083,8 @@ class CreaseSeamGraph:
             visited_pts=visited_pts,
             preferred_axis=preferred_axis,
             allow_long_bridge=allow_bridge,
+            reachable_hint_tree=reachable_hint_tree,
+            max_hint_dist_m=max_hint_dist_m,
         )
 
         rem_len = max(0.0, target_len - fwd_len)
@@ -1075,6 +1124,8 @@ class CreaseSeamGraph:
                 preferred_axis=preferred_axis,
                 init_dir=rev_init,
                 allow_long_bridge=allow_bridge,
+                reachable_hint_tree=reachable_hint_tree,
+                max_hint_dist_m=max_hint_dist_m,
             )
 
         full_pts = list(reversed(bwd_pts)) + [seed_ent.pos] + fwd_pts
@@ -1202,4 +1253,16 @@ class CreaseSeamGraph:
                 best_eid = cand_eid
 
         seed_ent = self.entries[best_eid]
-        return self._trace_seeded(seed_ent, zone_name, length_tier, target_len, lo_len, hi_len, want_shape, rng, preferred_axis)
+        return self._trace_seeded(
+            seed_ent,
+            zone_name,
+            length_tier,
+            target_len,
+            lo_len,
+            hi_len,
+            want_shape,
+            rng,
+            preferred_axis,
+            reachable_hint_tree=reachable_hint_tree,
+            max_hint_dist_m=max_hint_dist_m,
+        )

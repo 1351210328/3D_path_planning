@@ -60,7 +60,9 @@ def test_end_to_end_v3_build_and_zero_trust_verify(tmp_path: Path, family: str) 
     assert meta.avg_path_surface_dist_mm <= 64.0
     assert meta.crease_seam_ratio >= 0.45
     assert meta.non_straight_length_ratio >= 0.25
-    assert meta.schema_version == "4.1"
+    assert meta.schema_version == "4.2"
+    if meta.num_long_backbone_paths >= 1:
+        assert meta.interior_l4_ratio >= 0.50
     if family == "exotic_topology":
         assert meta.max_shell_opening_m <= 0.66
         assert meta.shell_open_area_ratio <= 0.26

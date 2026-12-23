@@ -275,20 +275,32 @@ def verify_scene_from_disk(
     if makespan <= 0.0:
         reasons.append("witness_makespan 非法")
 
-    # 5. 独立从磁盘视觉网格复核全部路径贴面距离（mm）、可行走廊存活率以及 v4.1 尺度/折痕形态指标
+    # 5. 独立从磁盘视觉网格复核全部路径贴面距离（mm）、可行走廊存活率以及 v4.1/v4.2 尺度/内腔长缝分布指标
     surf_q = SurfaceQueryHelper(vis_mesh, num_samples=20000, seed=101)
     path_surf_dists_mm: List[float] = []
     tot_len_v = 0.0
     non_str_len_v = 0.0
     l4_len_v = 0.0
+    l4_tot_v = 0
+    l4_int_v = 0
+    l3_tot_v = 0
+    l3_int_v = 0
     crease_cnt_v = 0
     for p in paths:
         d_s, _, _ = surf_q.nearest_surface(p.positions)
         path_surf_dists_mm.append(float(np.mean(d_s)) * 1000.0)
         pl_v = float(np.sum(np.linalg.norm(np.diff(p.positions, axis=0), axis=1)))
         tot_len_v += pl_v
-        if classify_length_tier(pl_v) == "L4_backbone":
+        t_v = classify_length_tier(pl_v)
+        if t_v == "L4_backbone":
             l4_len_v += pl_v
+            l4_tot_v += 1
+            if bool(getattr(p.meta, "is_interior", False)):
+                l4_int_v += 1
+        elif t_v == "L3_long":
+            l3_tot_v += 1
+            if bool(getattr(p.meta, "is_interior", False)):
+                l3_int_v += 1
         sc_v, _, _, _ = classify_path_morphology(p.positions)
         if sc_v != "straight":
             non_str_len_v += pl_v
@@ -321,5 +333,7 @@ def verify_scene_from_disk(
         non_straight_length_ratio=float(non_str_len_v / max(tot_len_v, 1e-6)),
         crease_seam_ratio=float(crease_cnt_v / max(1, len(paths))),
         long_backbone_length_ratio=float(l4_len_v / max(tot_len_v, 1e-6)),
+        interior_l4_ratio=float(l4_int_v / max(1, l4_tot_v)),
+        interior_l3_ratio=float(l3_int_v / max(1, l3_tot_v)),
         failure_reasons=reasons,
     )

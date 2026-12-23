@@ -179,14 +179,34 @@ def _classify_corner_zone(zone: InteriorCornerZone, body_min: np.ndarray, body_m
     return "interior_side_wall"
 
 
-# L4 超长骨干缝在六大区的工程权重（高度复现涂装工站：门槛-底板 35%、侧围/轮罩 24%、前围/尾门 16%、车顶流水槽 14%、内顶纵梁 11%）
+# v4.2 严格内腔角落长缝配比：L4/L3 长路径几乎全部锚定在模型内部角落（底板-门槛、内侧板、内前后隔板、内顶角），
+# 严禁外表面/上表面抢占长尺寸路径！（汽车白车身仅保留极少量外顶导水槽备选，工业 CSG/奇异体 100% 内腔！）
 L4_ZONE_WEIGHTS: Dict[str, float] = {
-    "interior_floor_corner": 0.30,
-    "interior_side_wall": 0.22,
-    "interior_front_rear": 0.14,
-    "exterior_ceiling_crease": 0.22,
-    "interior_ceiling": 0.12,
+    "interior_floor_corner": 0.34,
+    "interior_side_wall": 0.24,
+    "interior_front_rear": 0.22,
+    "interior_ceiling": 0.16,
+    "exterior_ceiling_crease": 0.04,
     "simple_accessible_seam": 0.00,
+}
+
+L3_ZONE_WEIGHTS: Dict[str, float] = {
+    "interior_floor_corner": 0.30,
+    "interior_side_wall": 0.26,
+    "interior_front_rear": 0.22,
+    "interior_ceiling": 0.18,
+    "exterior_ceiling_crease": 0.04,
+    "simple_accessible_seam": 0.00,
+}
+
+# 中短缝（L2/L1）负责补齐外顶折槽与 <=10% 简单外路径配额，保持全六区覆盖但不占用长路径名额！
+SHORT_ZONE_WEIGHTS: Dict[str, float] = {
+    "interior_ceiling": 0.16,
+    "interior_side_wall": 0.25,
+    "interior_front_rear": 0.15,
+    "interior_floor_corner": 0.18,
+    "exterior_ceiling_crease": 0.14,
+    "simple_accessible_seam": 0.12,
 }
 
 
@@ -265,15 +285,26 @@ def generate_candidate_paths(
         "L1_short": max(2.4, oversample_factor * 0.90),
     }
 
-    # 按 L4 -> L3 -> L2 -> L1 顺序生成分阶段任务列表
+    # 按 L4 -> L3 -> L2 -> L1 顺序生成分阶段任务列表（L4/L3 强聚焦内腔角落；L2/L1 补足外顶折槽与简单外路径！）
+    is_biw_family = guide.topology_family == "automotive_biw"
     plan_items: List[Tuple[str, str]] = []
     for tier in LENGTH_TIERS:
         q_t = max(1, int(tier_quotas.get(tier, 1)))
         n_cands_t = int(np.ceil(q_t * tier_oversample[tier]))
-        z_weights = L4_ZONE_WEIGHTS if tier == "L4_backbone" else ZONE_TARGET_WEIGHTS
+        if tier == "L4_backbone":
+            z_weights = dict(L4_ZONE_WEIGHTS)
+            if not is_biw_family:
+                z_weights["exterior_ceiling_crease"] = 0.0
+        elif tier == "L3_long":
+            z_weights = dict(L3_ZONE_WEIGHTS)
+            if not is_biw_family:
+                z_weights["exterior_ceiling_crease"] = 0.02
+        else:
+            z_weights = dict(SHORT_ZONE_WEIGHTS)
+        w_sum = sum(z_weights.values())
         tier_list: List[Tuple[str, str]] = []
         for zname in SURFACE_ZONES:
-            w = z_weights.get(zname, 0.0)
+            w = z_weights.get(zname, 0.0) / max(w_sum, 1e-8)
             if w <= 0.0:
                 continue
             cnt = max(2 if tier != "L4_backbone" else 1, int(round(n_cands_t * w)))
@@ -379,8 +410,8 @@ def generate_candidate_paths(
                     if ph is not None:
                         v_portal_hint, portal_id = ph
 
-                # 1. 精确贴面离缝投影（L4/L3 长缝允许在冲压筋条处最高 64mm 微抬，保持均值 <= 58mm）
-                max_surf_d = 0.064 if is_long_tier else 0.060
+                # 1. 精确贴面离缝投影（L4/L3 内腔折角长缝允许在冲压筋条/三面角处微抬，均值 <= 66mm）
+                max_surf_d = 0.066 if is_long_tier else 0.060
                 if visual_mesh is not None and len(visual_mesh.faces) > 0:
                     snapped_res = snap_and_verify_surface_seam(
                         raw_pts, off_dirs, surf_helper, wp_collider, target_standoff_m=standoff, max_allowed_dist_m=max_surf_d
@@ -388,6 +419,12 @@ def generate_candidate_paths(
                     if snapped_res is None:
                         continue
                     snapped_pts, actual_surf_d = snapped_res
+                    # 若 snap_and_verify_surface_seam 对极个别三面角端点做了裁剪，保持 off_dirs / tool_z 长度一致
+                    if len(snapped_pts) != len(tool_z):
+                        _, _, fn_snap = surf_helper.nearest_surface(snapped_pts)
+                        # 使用原首尾插值或保持指向表面
+                        idx_interp = np.linspace(0, len(tool_z) - 1, len(snapped_pts)).round().astype(int)
+                        tool_z = tool_z[idx_interp].copy()
                 else:
                     snapped_pts = raw_pts
                     actual_surf_d = standoff

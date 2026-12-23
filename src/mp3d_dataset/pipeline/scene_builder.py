@@ -209,7 +209,9 @@ def build_single_scene(
             last_reason = f"结构折痕多尺度候选路径池数量不足 ({len(cand_paths)} < {n_paths})"
             continue
 
-        # Step 4: Portal-Hub 连续驻留 + 1~3 臂贪心区间接力覆盖多尺度见证解规划！
+        # Step 4: Portal-Hub 连续驻留 + RCM 内腔自适应长缝 + 1~3 臂 SLERP 接力多尺度见证解规划！
+        max_ext_l4 = 1 if cfg.topology_family == "automotive_biw" else 0
+        max_ext_l3 = 2 if cfg.topology_family == "automotive_biw" else 1
         plan = solve_free_space_witness(
             kins=kins,
             candidate_paths=cand_paths,
@@ -226,6 +228,8 @@ def build_single_scene(
             crease_graph=crease_graph,
             tier_quotas=tier_quotas,
             target_total_length_m=target_total_len_m,
+            max_exterior_l4=max_ext_l4,
+            max_exterior_l3=max_ext_l3,
         )
         if plan is None:
             last_reason = "Portal-Hub 多机穿洞见证解未能覆盖足额多尺度路径"
@@ -251,11 +255,13 @@ def build_single_scene(
             last_reason = f"部分内表面区路径覆盖不足: {empty_zones} ({plan.zone_path_counts})"
             continue
 
-        # 统计 v4.1 涂装工站标定形态、尺度与结构折痕指标
+        # 统计 v4.1 / v4.2 涂装工站标定形态、尺度、结构折痕与内腔角落长缝分布指标
         tier_cnts: dict[str, int] = {t: 0 for t in LENGTH_TIERS}
         shape_cnts: dict[str, int] = {}
         tot_len_all = 0.0
         l4_len_sum = 0.0
+        l4_int_cnt = 0
+        l3_int_cnt = 0
         non_str_len_sum = 0.0
         crease_cnt = 0
         for sp_p in plan.selected_paths:
@@ -266,6 +272,10 @@ def build_single_scene(
             tier_cnts[tk] = tier_cnts.get(tk, 0) + 1
             if tk == "L4_backbone":
                 l4_len_sum += pl
+                if sp_p.meta.is_interior:
+                    l4_int_cnt += 1
+            elif tk == "L3_long" and sp_p.meta.is_interior:
+                l3_int_cnt += 1
             sc_k = sp_p.meta.shape_class or classify_path_morphology(sp_p.positions)[0]
             shape_cnts[sc_k] = shape_cnts.get(sc_k, 0) + 1
             if sc_k != "straight":
@@ -274,6 +284,8 @@ def build_single_scene(
                 crease_cnt += 1
 
         l4_ratio = l4_len_sum / max(tot_len_all, 1e-6)
+        l4_int_ratio = l4_int_cnt / max(1, tier_cnts["L4_backbone"])
+        l3_int_ratio = l3_int_cnt / max(1, tier_cnts["L3_long"])
         non_str_ratio = non_str_len_sum / max(tot_len_all, 1e-6)
         crease_ratio = crease_cnt / max(1, len(plan.selected_paths))
 
@@ -282,6 +294,9 @@ def build_single_scene(
             min_cr_req = 0.58 if cfg.topology_family == "exotic_topology" else 0.62
             if tier_cnts["L4_backbone"] < min_l4_req:
                 last_reason = f"L4 超长骨干缝数量过少 ({tier_cnts['L4_backbone']} < {min_l4_req}, total_len={tot_len_all:.1f}m)"
+                continue
+            if l4_int_cnt < min_l4_req or l4_int_ratio < 0.75:
+                last_reason = f"内腔角落 L4 长缝占比或数量不足 (int={l4_int_cnt}/{tier_cnts['L4_backbone']}={l4_int_ratio*100:.0f}%)"
                 continue
             if non_str_ratio < 0.38:
                 last_reason = f"非直线形态长度占比过低 ({non_str_ratio * 100:.1f}% < 38%)"
@@ -391,19 +406,22 @@ def build_single_scene(
             min_portal_wall_gap_m=round(min_gap_m, 3),
             max_portal_area_m2=round(max_p_area, 3),
             num_long_backbone_paths=int(tier_cnts["L4_backbone"]),
+            num_interior_long_backbone_paths=int(l4_int_cnt),
+            interior_l4_ratio=round(float(l4_int_ratio), 4),
+            interior_l3_ratio=round(float(l3_int_ratio), 4),
             long_backbone_length_ratio=round(float(l4_ratio), 4),
             non_straight_length_ratio=round(float(non_str_ratio), 4),
             crease_seam_ratio=round(float(crease_ratio), 4),
             length_tier_counts=dict(tier_cnts),
             shape_class_counts=dict(shape_cnts),
-            schema_version="4.1",
+            schema_version="4.2",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)
         return (
             True,
             meta,
-            f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, len={tot_len_all:.1f}m, L4={tier_cnts['L4_backbone']}, non_str={non_str_ratio*100:.0f}%, crease={crease_ratio*100:.0f}%, real_robots={real_cad_count}/{n_robots})",
+            f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, len={tot_len_all:.1f}m, L4={tier_cnts['L4_backbone']}[int:{l4_int_cnt}], L3_int={l3_int_ratio*100:.0f}%, non_str={non_str_ratio*100:.0f}%, crease={crease_ratio*100:.0f}%, real_robots={real_cad_count}/{n_robots})",
         )
 
     if scene_dir.exists():

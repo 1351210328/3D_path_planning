@@ -40,6 +40,8 @@ def _summarize_group(sub: List[Tuple[Dict[str, Any], Dict[str, Any]]]) -> Dict[s
         "avg_paths": float(np.mean([m["num_paths"] for m, _ in sub])),
         "avg_total_path_length_m": float(np.mean([m.get("total_path_length_m", 0.0) for m, _ in sub])),
         "avg_long_backbone_paths": float(np.mean([m.get("num_long_backbone_paths", 0) for m, _ in sub])),
+        "avg_interior_l4_pct": float(np.mean([v.get("interior_l4_ratio", 0.0) * 100.0 for _, v in sub])),
+        "avg_interior_l3_pct": float(np.mean([v.get("interior_l3_ratio", 0.0) * 100.0 for _, v in sub])),
         "avg_long_backbone_len_pct": float(np.mean([v.get("long_backbone_length_ratio", 0.0) * 100.0 for _, v in sub])),
         "avg_non_straight_len_pct": float(np.mean([v.get("non_straight_length_ratio", 0.0) * 100.0 for _, v in sub])),
         "avg_crease_seam_pct": float(np.mean([v.get("crease_seam_ratio", 0.0) * 100.0 for _, v in sub])),

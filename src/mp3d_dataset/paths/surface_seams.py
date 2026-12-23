@@ -287,7 +287,8 @@ def snap_and_verify_surface_seam(
 
     _, closest_pts, _ = surf_helper.nearest_surface(pts)
     snapped = np.zeros_like(pts)
-    min_wall_clear = 0.024
+    valid_mask = np.ones(len(pts), dtype=bool)
+    min_wall_clear = 0.023
 
     for i in range(len(pts)):
         d_dir = dirs[i]
@@ -295,19 +296,35 @@ def snap_and_verify_surface_seam(
         if wp_collider is not None and wp_collider.has_geometry:
             if wp_collider.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), min_wall_clear, 0.0):
                 found = False
-                for extra in (0.008, 0.016, 0.026, 0.038):
+                for extra in (0.008, 0.016, 0.024, 0.032, 0.042):
                     c_try = closest_pts[i] + (target_standoff_m + extra) * d_dir
                     if not wp_collider.capsule_collides(c_try, c_try + np.array([0.0, 0.0, 1e-4]), min_wall_clear, 0.0):
                         cand = c_try
                         found = True
                         break
                 if not found:
-                    return None
+                    valid_mask[i] = False
         snapped[i] = cand
+
+    if not np.all(valid_mask):
+        # 对尖锐三面内角极个别夹逼点，自动截取最长合法连续子链而非整条丢弃！
+        best_s, best_e = 0, -1
+        cur_s = -1
+        for i, ok_v in enumerate(valid_mask):
+            if ok_v:
+                if cur_s < 0:
+                    cur_s = i
+                if (i - cur_s) > (best_e - best_s):
+                    best_s, best_e = cur_s, i
+            else:
+                cur_s = -1
+        if (best_e - best_s + 1) < max(3, int(len(pts) * 0.65)):
+            return None
+        snapped = snapped[best_s : best_e + 1]
 
     final_dists, _, _ = surf_helper.nearest_surface(snapped)
     mean_d = float(np.mean(final_dists))
-    if mean_d > max_allowed_dist_m or float(np.max(final_dists)) > max_allowed_dist_m + 0.035:
+    if mean_d > max_allowed_dist_m or float(np.max(final_dists)) > max_allowed_dist_m + 0.040:
         return None
     return snapped, mean_d
 
@@ -534,6 +551,9 @@ def resample_and_orient_seam(
     approach_hint_dir: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """将贴面骨架点按弧长均匀重采样并生成无跳变连续 6-DoF 四元数序列 [qx, qy, qz, qw]。"""
+    if len(tool_z_in) != len(pts_in):
+        idx_tz = np.linspace(0, len(tool_z_in) - 1, len(pts_in)).round().astype(int)
+        tool_z_in = tool_z_in[idx_tz]
     diffs = np.diff(pts_in, axis=0)
     seg_lens = np.linalg.norm(diffs, axis=1)
     keep = np.concatenate([[True], seg_lens > 1e-5])

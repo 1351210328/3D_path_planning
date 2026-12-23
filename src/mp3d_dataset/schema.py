@@ -229,6 +229,8 @@ class VerificationSummary:
     non_straight_length_ratio: float = 0.0
     crease_seam_ratio: float = 0.0
     long_backbone_length_ratio: float = 0.0
+    interior_l4_ratio: float = 0.0
+    interior_l3_ratio: float = 0.0
     failure_reasons: List[str] = field(default_factory=list)
 
 
@@ -276,14 +278,17 @@ class SceneMetadata:
     zone_path_counts: Dict[str, int] = field(default_factory=dict)
     min_portal_wall_gap_m: float = 0.0
     max_portal_area_m2: float = 0.0
-    # v4.1 涂装工站标定多尺度与结构折痕审计字段
+    # v4.1 / v4.2 涂装工站标定多尺度、结构折痕与内腔角落长缝分布审计字段
     num_long_backbone_paths: int = 0
+    num_interior_long_backbone_paths: int = 0
+    interior_l4_ratio: float = 0.0
+    interior_l3_ratio: float = 0.0
     long_backbone_length_ratio: float = 0.0
     non_straight_length_ratio: float = 0.0
     crease_seam_ratio: float = 0.0
     length_tier_counts: Dict[str, int] = field(default_factory=dict)
     shape_class_counts: Dict[str, int] = field(default_factory=dict)
-    schema_version: str = "4.1"
+    schema_version: str = "4.2"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",
