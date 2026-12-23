@@ -1,0 +1,122 @@
+# MP3D-Synth v4.2 内腔角落长路径定向分布 + 涂装工站标定 12 例审阅原型配置
+# 严格保留 v4.1 已验收的模型尺寸/分布/形状、机械臂型号/尺寸/布局以及路径形态/长度层级，
+# 专项升级：强制 L4 (>=1.0m) 与 L3 (0.45~1.0m) 长尺寸路径主要分布于模型内部角落（底板-门槛、内侧板、内前后板、内顶角），
+# 严控外表面/上表面长路径（汽车白车身至多 1 条外顶导水槽 L4，工业 CSG/奇异体 0 条外部 L4，简单外路径 0 条长缝）！
+dataset_name: "mp3d_v4_2_prototype_12"
+output_dir: "datasets/mp3d_v4_2_prototype_12"
+base_seed: 20261101
+workers: 12
+max_retries_per_scene: 8
+
+path_step_m: 0.036
+traj_dt_s: 0.035
+coacd_threshold: 0.068
+coacd_max_hulls: 64
+sdf_grid_resolution: 56
+real_robot_ratio: 0.75
+min_required_paths: 100
+
+splits:
+  train: 12
+  val: 0
+  test: 0
+
+topology_families:
+  automotive_biw: 0.50
+  industrial_csg: 0.25
+  exotic_topology: 0.25
+
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [102, 138]
+    handoff_path_ratio: [0.15, 0.28]
+    free_space_path_ratio: [0.06, 0.10]
+    multi_mode_ratio: 0.25
+    clearance_m: [0.016, 0.040]
+    baffle_count: [2, 4]
+    max_interior_j123_span_rad: 0.78
+
+explicit_scenes:
+  # ---- 4 款真实汽车白车身（本地 涂装工站 SUV + 公开 DrivAer 跑车 / Toyota Yaris 掀背 / Toyota Camry 轿车）----
+  - scene_id: "scene_00000"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [4, 4]
+    num_paths: [110, 135]
+    min_required_paths: 105
+  - scene_id: "scene_00001"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [4, 4]
+    num_paths: [108, 132]
+    min_required_paths: 102
+  - scene_id: "scene_00002"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [3, 4]
+    num_paths: [105, 128]
+    min_required_paths: 100
+  - scene_id: "scene_00003"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_camry_sedan"
+    num_robots: [4, 5]
+    num_paths: [110, 135]
+    min_required_paths: 105
+
+  # ---- 2 款程序化全尺寸汽车白车身（低矮跑车 + 多窗厢式车）----
+  - scene_id: "scene_00004"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [3, 4]
+    num_paths: [106, 128]
+    min_required_paths: 100
+  - scene_id: "scene_00005"
+    topology_family: "automotive_biw"
+    topology_subtype: "van_frame"
+    num_robots: [4, 5]
+    num_paths: [110, 136]
+    min_required_paths: 102
+
+  # ---- 3 款弹性多孔位工业大件 ----
+  - scene_id: "scene_00006"
+    topology_family: "industrial_csg"
+    topology_subtype: "fuselage_bulkhead"
+    num_robots: [4, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00007"
+    topology_family: "industrial_csg"
+    topology_subtype: "multi_chamber_vault"
+    num_robots: [3, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00008"
+    topology_family: "industrial_csg"
+    topology_subtype: "flanged_pressure_hull"
+    num_robots: [3, 5]
+    num_paths: [102, 124]
+    min_required_paths: 100
+
+  # ---- 3 款密封弹性多孔位奇异体 ----
+  - scene_id: "scene_00009"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    seed: 20261199
+    num_robots: [3, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00010"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    seed: 20261257
+    num_robots: [4, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00011"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    num_robots: [3, 5]
+    num_paths: [100, 120]
+    min_required_paths: 100

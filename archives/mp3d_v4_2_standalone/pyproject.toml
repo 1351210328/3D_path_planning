@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mp3d-dataset-v4-2"
+version = "4.2.0"
+description = "MP3D-Synth v4.2 独立封存备选版：涂装工站标定 + 内腔角落长缝 + RCM自适应SLERP换臂接力 3D多机械臂路径规划虚拟数据集引擎"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.11",
+    "trimesh>=4.0",
+    "manifold3d>=3.0",
+    "coacd>=1.0",
+    "scikit-image>=0.24",
+    "networkx>=3.2",
+    "matplotlib>=3.8",
+    "plotly>=5.20",
+    "PyYAML>=6.0",
+    "tqdm>=4.65",
+    "pillow>=10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

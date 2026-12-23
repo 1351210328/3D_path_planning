@@ -1,0 +1,38 @@
+# MP3D-Synth v4.2 独立封存备选版：500 场景全量数据集配置（train 400 / val 50 / test 50）
+# 如需直接启用 v4.2 封存方案生成全量基准数据集，可直接传入本配置文件运行：
+#   python scripts/generate_dataset.py --config configs/v4_2_dataset_full_500.yaml --workers 12
+dataset_name: "mp3d_v4_2_full_500"
+output_dir: "datasets/mp3d_v4_2_full_500"
+base_seed: 20264201
+workers: 12
+max_retries_per_scene: 8
+
+path_step_m: 0.036
+traj_dt_s: 0.035
+coacd_threshold: 0.068
+coacd_max_hulls: 64
+sdf_grid_resolution: 56
+real_robot_ratio: 0.75
+min_required_paths: 100
+
+splits:
+  train: 400
+  val: 50
+  test: 50
+
+topology_families:
+  automotive_biw: 0.50
+  industrial_csg: 0.25
+  exotic_topology: 0.25
+
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [102, 138]
+    handoff_path_ratio: [0.15, 0.28]
+    free_space_path_ratio: [0.06, 0.10]
+    multi_mode_ratio: 0.25
+    clearance_m: [0.016, 0.040]
+    baffle_count: [2, 4]
+    max_interior_j123_span_rad: 0.78

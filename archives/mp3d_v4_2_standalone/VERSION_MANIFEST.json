@@ -1,0 +1,264 @@
+{
+    "archive_name":  "mp3d_v4_2_standalone",
+    "schema_version":  "4.2",
+    "package_version":  "4.2.0",
+    "archived_at":  "2026-12-23",
+    "source_git_commit":  "0751b16",
+    "standalone_verified":  true,
+    "baseline_12_prototypes":  {
+                                   "zero_trust_pass_rate":  "12/12 (100.0%)",
+                                   "pytest_pass_rate":  "18/18 (100.0%)",
+                                   "l4_interior_ratio":  "98/100 (98.0%)",
+                                   "l3_interior_ratio":  "208/215 (96.7%)",
+                                   "avg_total_path_length_m":  37.82,
+                                   "automotive_biw_avg_len_m":  45.15,
+                                   "crease_seam_ratio_pct":  90.13,
+                                   "non_straight_len_pct":  87.4,
+                                   "avg_j123_work_range_deg":  13.82,
+                                   "max_pos_err_mm":  0.95,
+                                   "max_rot_err_mrad":  11.55
+                               },
+    "file_count":  48,
+    "files":  [
+                  {
+                      "path":  "configs/v4_2_dataset_full_500.yaml",
+                      "bytes":  1015,
+                      "sha256":  "c546ea4e543b1d1cc90e07c18942a0a0fe0efe491b96617a0d4b7b3c75ed59c2"
+                  },
+                  {
+                      "path":  "configs/v4_2_prototype_12.yaml",
+                      "bytes":  3874,
+                      "sha256":  "0c760f03c1c8fa9fdff0c1c4d4dd3bedbad5e01e11870332b6b82e3abafb15f9"
+                  },
+                  {
+                      "path":  "docs/v4_2_path_engine_and_report.md",
+                      "bytes":  6645,
+                      "sha256":  "7c537a4d825d08b6904391cf47540c66c2e74389d075c90b737804782b8d4ea5"
+                  },
+                  {
+                      "path":  "pyproject.toml",
+                      "bytes":  750,
+                      "sha256":  "0a9fdb62d1b8e77dcf397f8fe90397655cec4c14bd3551f82d279fb71772c12c"
+                  },
+                  {
+                      "path":  "README.md",
+                      "bytes":  4962,
+                      "sha256":  "d71014984efd217379204d3dff3364b4807b500182d4f0dcfc8893b3d43c4f49"
+                  },
+                  {
+                      "path":  "scripts/export_blender.py",
+                      "bytes":  20594,
+                      "sha256":  "735d6d85b53181eafe89ab1136312e4050dd8ae9061d3ecb31f9c897e7b6cda6"
+                  },
+                  {
+                      "path":  "scripts/extract_isaac_robots.py",
+                      "bytes":  29089,
+                      "sha256":  "ed4505b847e1a06f348dc7ba841850b106412b11a419bf0f880198885de46182"
+                  },
+                  {
+                      "path":  "scripts/generate_dataset.py",
+                      "bytes":  1012,
+                      "sha256":  "46b55876e372cf6ab3a735d68b846b114d06a2ab09de1bb9528461837f674f19"
+                  },
+                  {
+                      "path":  "scripts/prepare_public_biw.py",
+                      "bytes":  34484,
+                      "sha256":  "55add6bbf38fc5ea350b1d2841571a641deeee15480514472ad43370b6034fa3"
+                  },
+                  {
+                      "path":  "scripts/run_standalone_selftest.sh",
+                      "bytes":  1442,
+                      "sha256":  "3ad27676cb80d73e1b456ac5a9d3e1879ec7a986a04179734f6f04322ac5bb14"
+                  },
+                  {
+                      "path":  "scripts/verify_dataset.py",
+                      "bytes":  8107,
+                      "sha256":  "d2081c6510c0f3a7d6ee677d497f6747a78b412ad7a062909b850f178a462479"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/__init__.py",
+                      "bytes":  109,
+                      "sha256":  "58afcc454cbbf6d42f700fa63abe876393404957ffc08ed9019233f78f3b616d"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/__init__.py",
+                      "bytes":  1015,
+                      "sha256":  "7a8a8475cb05197149b30e1143652f9ee86d65fc02c0aa241644f8d2bdf0eca7"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/anti_imprint.py",
+                      "bytes":  11294,
+                      "sha256":  "e032fe3158914e8f53fcba48ee7ab1cd4fa5549955ab9bd63ce1b37369ceae03"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/automotive.py",
+                      "bytes":  28891,
+                      "sha256":  "a903ef79fd2aaf53644364c64e9ac908d464b81d217195d7f3b7aa48e2a02265"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/exotic_sdf.py",
+                      "bytes":  33962,
+                      "sha256":  "fee041d5daa7faedbfc9b3b4833a7a3ded4474d843f2cb0613e8fd02e1d14f62"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/industrial_csg.py",
+                      "bytes":  30270,
+                      "sha256":  "ab1ef65b7b9ce7a917c4bfdd16d96e66d454038447647a066b6598e07fc8a3a3"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/mesh_postprocess.py",
+                      "bytes":  3730,
+                      "sha256":  "bc17af24572e8802f5005a8b20f17cebb4d14ac6011ffb5a969e4af5f52774bd"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/portal_shells.py",
+                      "bytes":  14264,
+                      "sha256":  "63aff2a9154e1e3f5fc1de71af6c7e0bbb12325ad586c39f7fa44f8fab525c60"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/geometry/real_biw.py",
+                      "bytes":  5356,
+                      "sha256":  "d594f1c7fe9ab048b204677806c2387a64ea0bfc74559205d557cd3ece492992"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/paths/__init__.py",
+                      "bytes":  274,
+                      "sha256":  "fb3cf5e2eab89112a37d0976a89fd43ae1e85f27227051019d20f98c2e73a0bb"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/paths/crease_graph.py",
+                      "bytes":  56489,
+                      "sha256":  "a51c4389bca95ec6961c0039fb36b291ffd96a49c0e6ad69fd557769638e9c0f"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/paths/guide_manifolds.py",
+                      "bytes":  4768,
+                      "sha256":  "e7c7c9488b3629ef1c199e256b1257c3e80f69e49d774afff4a4db52e61a1916"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/paths/path_generator.py",
+                      "bytes":  23845,
+                      "sha256":  "2e7de4e41e6df6dfc6e4ae2ef7f0d1cd764407ae3aad78f1eb53382a14562cda"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/paths/surface_seams.py",
+                      "bytes":  29721,
+                      "sha256":  "e222c1e949236428f239ec91cec92abecef5d93ac350b49befee5ddb1610b00a"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/pipeline/__init__.py",
+                      "bytes":  388,
+                      "sha256":  "75fc637ff18a92934f022158b5a7103715b24cdc43ca4ce804d35fa4bb10816e"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/pipeline/batch_runner.py",
+                      "bytes":  12792,
+                      "sha256":  "abcf1a2927d90173c5f4c9b380ee1d16d83e866da1d5e2ae9956bf3f1b54ab1c"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/pipeline/loader.py",
+                      "bytes":  4530,
+                      "sha256":  "b741d9b3c94640acc5b42795441c83f28cd65ef32ebb9f069b9cf4f8f13d7ec6"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/pipeline/scene_builder.py",
+                      "bytes":  20901,
+                      "sha256":  "26dfad36b76a2dee9a34064b05fb517ff1b5168d49477f6a454d8a13ade05327"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/pipeline/verifier.py",
+                      "bytes":  14716,
+                      "sha256":  "9f50ac1dab0e4e0fc580b7199d75925efab393112972a174df50f8ddbb251f01"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/robot/__init__.py",
+                      "bytes":  498,
+                      "sha256":  "3b239c90226fb6311ab0262b7ae5e55034841e2c1509e583b509c3ce61d81170"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/robot/generator.py",
+                      "bytes":  20881,
+                      "sha256":  "17be2ff7d2bdedd6402e0be856bf883da6907ba51893e4b239e25b61a28a46c3"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/robot/kinematics.py",
+                      "bytes":  23896,
+                      "sha256":  "fb018c1d8e4103353cb070c72a2197da9e93f3675220daefb9409d0980554c2a"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/robot/layout.py",
+                      "bytes":  18540,
+                      "sha256":  "6a5b86070a672931a90a24b8280915d9f5cd3d80afd792d76ebb867200dd3415"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/robot/urdf_builder.py",
+                      "bytes":  7772,
+                      "sha256":  "e3014655e3832d751a110b3a0184512e26a78c4efb75349e1d35944a6c6e80a6"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/schema.py",
+                      "bytes":  18257,
+                      "sha256":  "53b646b5ede2236102cd1662a06b42635113c10df074d77b9282ef42e23aa607"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/viz/__init__.py",
+                      "bytes":  82,
+                      "sha256":  "ac06f41d71547f2138ea9ef54c0e6018da00450c4dea30cd961722a0b9cd7424"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/viz/blender_scene.py",
+                      "bytes":  31714,
+                      "sha256":  "5fdd704042b68e1d0847c45cd1065ef5fd773d9cebfa92500bfcd622a6570473"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/witness/__init__.py",
+                      "bytes":  950,
+                      "sha256":  "59b6cc5445186bdfe8e1354b330eaf631b68071e009c12bd035b58af50284cbf"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/witness/collision.py",
+                      "bytes":  17759,
+                      "sha256":  "602f96a95330cebc0e35ee49631060cf138fa3774f4797d6fda07750007c4fbc"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/witness/planner.py",
+                      "bytes":  126572,
+                      "sha256":  "1967a2689600af7d4a651f38ac0678bfb24c5c5985ca17b64c52b073afb5b6a8"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/witness/rrt_planner.py",
+                      "bytes":  19329,
+                      "sha256":  "b0f79c69c8ad3f7eb61dbc1a40dbe34bc3e8d6dff3f29e8acf52b94d326840e1"
+                  },
+                  {
+                      "path":  "src/mp3d_dataset/witness/swept_volume.py",
+                      "bytes":  9747,
+                      "sha256":  "ac84ad4eb81659a4ae9f759cf32be0e321fdb89364635ab12353ad1b6c9f8932"
+                  },
+                  {
+                      "path":  "tests/test_crease_multiscale.py",
+                      "bytes":  3576,
+                      "sha256":  "95e443578a795bd493df2b42f4eec5e2bec399ded4d63ec2e206ae3ed992adae"
+                  },
+                  {
+                      "path":  "tests/test_end_to_end.py",
+                      "bytes":  3378,
+                      "sha256":  "3281338e90f0354211894f377d5a1c4ca438a8bdb2739eac1fa847df57dc84ed"
+                  },
+                  {
+                      "path":  "tests/test_geometry_families.py",
+                      "bytes":  3783,
+                      "sha256":  "ae6250dd7878cdae5b443a48ee0d2b255c4bf7197603fc0b052cefeff5f6759a"
+                  },
+                  {
+                      "path":  "tests/test_robot_kinematics.py",
+                      "bytes":  5181,
+                      "sha256":  "da9c7ca96984dd8aade9f53d7150c639a97e5e66af1e9edc25cb3c1c83aca77d"
+                  },
+                  {
+                      "path":  "tests/test_witness_swept.py",
+                      "bytes":  3766,
+                      "sha256":  "2375d07b027d1ed3483ca115af42f7f44c8d757e5b2fe04fc0d3e63794677dcd"
+                  }
+              ]
+}
