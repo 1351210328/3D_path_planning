@@ -33,9 +33,11 @@ from .anti_imprint import manifold_box, manifold_to_hull_pair, manifold_to_trime
 from .micro_details import (
     C2VoxelSculptor,
     HemmingBeadSpec,
+    HighFreqInteriorCorrugationSpec,
     MacroCrowningWarp,
     MicroDetailPlan,
     OrganicBossDimpleSpec,
+    SharpInteriorCreaseSpec,
     StampedChannelSpec,
     UndulationSpec,
     apply_micro_details_to_mesh,
@@ -598,14 +600,21 @@ def generate_industrial_shell(
                 pid += 1
         _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs)
 
-    # 规划前预熔接腔内顶部与底部圆角加强角撑肋（彻底取代旧版 Step 5 硬贴直角方盒！）
+    # v5.1 规划前预熔接腔内斜角锐角角撑肋（与底板/顶板呈 ~55°~70° 真正锐角内口袋，外表面保持丝滑 C2！）
     for side in (-1.0, 1.0):
         for bi in range(len(bay_xs) - 1):
             xm = 0.5 * float(bay_xs[bi] + bay_xs[bi + 1])
+            # 底部斜向角撑（与底板形成锐角沟槽）
             sculptor.add_capsule(
-                np.array([xm, side * (hy - wt - 0.02), z_bot + wt + 0.04]),
-                np.array([xm, side * (hy - wt - 0.16), z_bot + wt + 0.02]),
-                radius=0.036, k_smooth=0.028,
+                np.array([xm, side * (hy - wt - 0.02), z_bot + wt + 0.12]),
+                np.array([xm, side * (hy - wt - 0.22), z_bot + wt + 0.01]),
+                radius=0.036, k_smooth=0.012,
+            )
+            # 顶部斜向加强角撑（形成顶角锐角内口袋）
+            sculptor.add_capsule(
+                np.array([xm, side * ((hy_top_eff if hy_top_eff else hy) - wt - 0.02), z_top - wt - 0.12]),
+                np.array([xm, side * ((hy_top_eff if hy_top_eff else hy) - wt - 0.20), z_top - wt - 0.01]),
+                radius=0.032, k_smooth=0.012,
             )
 
     # 提取 Stage 1 流形基壳 + 施加温和压力壳宏观拱度
@@ -762,7 +771,27 @@ def generate_industrial_shell(
                 )
             )
 
-    # 将全部 F1/F2/F3/F4 特征控制点精确吸附至经拱度变换后的真实基壳表面
+    # F7 (v5.1): 工业多腔内部底角/顶角/隔框锐角 V 型深接缝凹槽
+    sharp_creases: List[SharpInteriorCreaseSpec] = []
+    hy_t_use = hy_top_eff if hy_top_eff is not None else hy
+    for side in (-1.0, 1.0):
+        stag = "r" if side > 0 else "l"
+        for z_pos, nz_s, y_w, tag_v in [
+            (z_bot + wt, 0.707, hy - wt - 0.03, "floor_corner"),
+            (z_top - wt, -0.707, hy_t_use - wt - 0.03, "ceil_corner"),
+        ]:
+            p0_v = crown.warp_points(np.array([[-hx + wt + 0.08, side * y_w, z_pos]], dtype=np.float64))[0]
+            p1_v = crown.warp_points(np.array([[hx - wt - 0.08, side * y_w, z_pos]], dtype=np.float64))[0]
+            sharp_creases.append(
+                SharpInteriorCreaseSpec(
+                    name=f"ind_sharp_{tag_v}_v_{stag}",
+                    polyline=make_line_polyline(p0_v, p1_v, n_pts=24),
+                    preferred_normal=np.array([0.0, -side * 0.707, nz_s]),
+                    depth_m=0.020, half_width_m=0.032, shoulder_amp_m=0.005, eps=0.018,
+                )
+            )
+
+    # 将全部 F1/F2/F3/F4/F7 特征控制点精确吸附至经拱度变换后的真实基壳表面
     V_base = np.asarray(base_mesh.vertices, dtype=np.float64)
     v_tree_base = cKDTree(V_base)
 
@@ -779,6 +808,8 @@ def generate_industrial_shell(
         hb.polyline = _snap_poly_ind(hb.polyline)
     for ch in stamped_channels:
         ch.polyline = _snap_poly_ind(ch.polyline)
+    for sc in sharp_creases:
+        sc.polyline = _snap_poly_ind(sc.polyline)
     for bd in boss_dimples:
         _, idx_b = v_tree_base.query(bd.center)
         bd.center = V_base[int(idx_b)].copy()
@@ -787,11 +818,19 @@ def generate_industrial_shell(
         hemming_beads=hemming_beads,
         stamped_channels=stamped_channels,
         boss_dimples=boss_dimples,
+        sharp_interior_creases=sharp_creases,
         undulation=UndulationSpec(
             seed=int(rng.integers(0, 2**31 - 1)),
             amp_m=float(rng.uniform(0.0048, 0.0080)),
             wavelengths_m=(0.40, 0.25, 0.16),
             portal_clear_margin_m=0.055,
+        ),
+        interior_corrugation=HighFreqInteriorCorrugationSpec(
+            seed=int(rng.integers(0, 2**31 - 1)),
+            cavity_center=np.array([0.0, 0.0, cz], dtype=np.float64),
+            amp_m=float(rng.uniform(0.010, 0.014)),
+            wavelengths_m=(0.125, 0.085, 0.062),
+            portal_clear_margin_m=0.058,
         ),
         wall_thickness_m=wt,
     )

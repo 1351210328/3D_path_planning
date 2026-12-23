@@ -31,8 +31,10 @@ from ..schema import InteriorCornerZone, PortalSpec
 from .anti_imprint import manifold_box
 from .micro_details import (
     HemmingBeadSpec,
+    HighFreqInteriorCorrugationSpec,
     MicroDetailPlan,
     OrganicBossDimpleSpec,
+    SharpInteriorCreaseSpec,
     StampedChannelSpec,
     UndulationSpec,
     apply_micro_details_to_mesh,
@@ -461,15 +463,70 @@ def _build_exotic_micro_detail_plan(
             )
             placed_boss_pts.append(pt.copy())
 
+    # 2.5 F7 (v5.1): 奇异体内部高复杂度锐角/直角 V 型深接缝凹槽（内底、内顶、两侧内壁与前后内端壁！）
+    sharp_creases: List[SharpInteriorCreaseSpec] = []
+    # 沿内腔上下左右 4 条主要内折角走廊刻出锋利 60°~88° V 型接缝深谷，供强制 Phase 0 路径深入锐角内部！
+    xs_ic = np.linspace(-hx * 0.68, hx * 0.68, 20)
+    for y_s in (-1.0, 1.0):
+        for z_s, tag_z in [(-1.0, "floor"), (1.0, "ceil")]:
+            raw_v = np.column_stack([
+                xs_ic,
+                np.full_like(xs_ic, y_s * hy * 0.72),
+                np.full_like(xs_ic, cz + z_s * hz * 0.72),
+            ])
+            n_pref = np.array([0.0, -y_s * 0.707, -z_s * 0.707], dtype=np.float64)
+            sharp_creases.append(
+                SharpInteriorCreaseSpec(
+                    name=f"exotic_inner_acute_v_{'r' if y_s > 0 else 'l'}_{tag_z}",
+                    polyline=_snap_curve(raw_v),
+                    preferred_normal=n_pref,
+                    depth_m=float(rng.uniform(0.025, 0.032)),
+                    half_width_m=float(rng.uniform(0.024, 0.030)),
+                    shoulder_amp_m=0.006,
+                    end_taper_m=0.055,
+                    warp_amp_m=0.009,
+                    eps=0.012,
+                )
+            )
+    # 沿内腔前后中部两条环向内壁刻出竖向/斜向锐角折槽
+    for x_s, xtag in [(-0.42, "rear_ring"), (0.42, "front_ring")]:
+        angs_r = np.linspace(-0.78 * np.pi, 0.78 * np.pi, 18)
+        raw_ring = np.column_stack([
+            np.full_like(angs_r, x_s * hx),
+            hy * 0.76 * np.sin(angs_r),
+            cz + hz * 0.72 * np.cos(angs_r),
+        ])
+        sharp_creases.append(
+            SharpInteriorCreaseSpec(
+                name=f"exotic_inner_ring_v_{xtag}",
+                polyline=_snap_curve(raw_ring),
+                preferred_normal=None,
+                depth_m=float(rng.uniform(0.024, 0.030)),
+                half_width_m=0.026,
+                shoulder_amp_m=0.006,
+                end_taper_m=0.055,
+                warp_amp_m=0.009,
+                eps=0.012,
+            )
+        )
+
     return MicroDetailPlan(
         hemming_beads=hemming_beads,
         stamped_channels=stamped_channels,
         boss_dimples=boss_dimples,
+        sharp_interior_creases=sharp_creases,
         undulation=UndulationSpec(
             seed=int(rng.integers(0, 2**31 - 1)),
             amp_m=float(rng.uniform(0.0085, 0.0125)),
             wavelengths_m=(0.35, 0.22, 0.14),
             portal_clear_margin_m=0.060,
+        ),
+        interior_corrugation=HighFreqInteriorCorrugationSpec(
+            seed=int(rng.integers(0, 2**31 - 1)),
+            cavity_center=np.array([0.0, 0.0, cz], dtype=np.float64),
+            amp_m=float(rng.uniform(0.019, 0.024)),
+            wavelengths_m=(0.110, 0.074, 0.052),
+            portal_clear_margin_m=0.062,
         ),
         wall_thickness_m=wall_t,
     )
@@ -600,11 +657,41 @@ def generate_exotic_shell(
             phi_armor = smin_c2(phi_armor, d_ring_shell, k=0.065)
         phi_sealed = phi_armor
 
+    # v5.1 奇异体内部高复杂度锐角/折肋结构（打破内腔过于光滑的“空心蛋壳”，同时保留宽敞中央跨腔作业走廊！）：
+    # 1) 内腔四周贴壁高频 V 型折肋/人字形尖角加强筋（k_in ≈ 9.2 rad/m，波长 ~95mm，内伸 45~58mm，
+    #    采用极小倒角 k=0.010m 与内壁交汇，直接构造出大量 65°~95° 锐角/直角内凹接缝谷底！）；
+    # 2) 内腔前后 2 道阶梯环向隔框肋（避开中央跨腔穿洞走廊，制造深直角内折口袋！）。
+    d_core_open = (
+        np.sqrt((X / (hx * 0.73)) ** 2 + (Y / (hy * 0.71)) ** 2 + ((Z - cz) / (hz * 0.70)) ** 2) - 1.0
+    ) * (min(hx, hy, hz) * 0.72)
+    ph_in = rng.uniform(0.0, 2.0 * np.pi, size=3)
+    k_in = float(rng.uniform(8.8, 11.4))
+    # 高频锐折波肋（严格限制在内壁内侧 0~56mm 浅带，绝不切穿外装甲、绝不堵塞中央跨腔走廊！）
+    wave_in = (
+        np.abs(np.sin(k_in * X + 0.45 * np.cos(k_in * 0.7 * Y) + ph_in[0]))
+        + 0.75 * np.abs(np.sin(k_in * 0.9 * (Z - cz) + 0.40 * np.sin(k_in * 0.6 * X) + ph_in[1]))
+    )
+    d_inner_flutes = (0.50 - wave_in) / (k_in * 1.15)
+    d_flute_shell = np.maximum(
+        np.maximum(d_inner_flutes, -(d_skin + wall_t + 0.056)),
+        np.maximum(d_skin + wall_t * 0.68, -d_core_open),
+    )
+    phi_sealed = smin_c2(phi_sealed, d_flute_shell, k=0.010)
+
+    # 两道带锐角根部的内腔前后环向隔框肋（保留中央宽阔通道，确保双孔/三孔机械臂轻松突破 100+ 路径！）
+    for x_rib in (-hx * 0.46, hx * 0.46):
+        d_rib_x = np.maximum(
+            np.abs(X - x_rib) - 0.052,
+            np.maximum(d_skin + wall_t * 0.62, -d_core_open + 0.01),
+        )
+        phi_sealed = smin_c2(phi_sealed, d_rib_x, k=0.010)
+
+    # 保持原有顶部中央加强筋
     d_inner_rib = np.maximum(
-        np.maximum(np.abs(X) - 0.08, np.abs(Y) - hy * 0.85),
+        np.maximum(np.abs(X) - 0.075, np.abs(Y) - hy * 0.85),
         np.maximum(Z - (cz + hz * 0.88), (cz + hz * 0.68) - Z),
     )
-    phi_sealed = smin_c2(phi_sealed, np.maximum(d_inner_rib, d_skin + 0.04), k=0.045)
+    phi_sealed = smin_c2(phi_sealed, np.maximum(d_inner_rib, d_skin + 0.04), k=0.014)
 
     phi_final = _apply_portal_collars_and_tunnels(phi_sealed, X, Y, Z, portals, wall_t=wall_t)
 
@@ -647,7 +734,17 @@ def generate_exotic_shell(
         kept = [c for c in comps if len(c.faces) >= max(300, int(max_f * 0.12))]
         mesh = trimesh.util.concatenate(kept)
 
-    trimesh.smoothing.filter_taubin(mesh, lamb=0.30, nu=-0.315, iterations=4)
+    # 轻度外表面匀化，内腔顶点保留 70% 原始锐利折肋！
+    v_mc_raw = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    vn_mc = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    to_c_mc = np.array([0.0, 0.0, cz], dtype=np.float64)[None, :] - v_mc_raw
+    to_c_mc /= np.maximum(np.linalg.norm(to_c_mc, axis=1, keepdims=True), 1e-6)
+    is_int_mc = np.sum(vn_mc * to_c_mc, axis=1) > 0.25
+    trimesh.smoothing.filter_taubin(mesh, lamb=0.28, nu=-0.295, iterations=3)
+    if np.any(is_int_mc):
+        v_sm_mc = np.asarray(mesh.vertices, dtype=np.float64)
+        v_sm_mc[is_int_mc] = 0.70 * v_mc_raw[is_int_mc] + 0.30 * v_sm_mc[is_int_mc]
+        mesh.vertices = v_sm_mc
     mesh.fix_normals()
 
     # 先基于基础流形极速构建兼容凸包群（~0.7s；实际精确碰撞由 BVHModelOBBRSS 直接在 v5 终态网格上执行！）

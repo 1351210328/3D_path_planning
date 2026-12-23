@@ -109,6 +109,28 @@ def stamped_trough_profile_c2(
     return float(amp_m) * w_in + float(shoulder_amp_m) * w_sh
 
 
+def sharp_v_crease_profile(
+    r: np.ndarray | float,
+    depth_m: float = 0.020,
+    shoulder_amp_m: float = 0.005,
+    eps: float = 0.018,
+) -> np.ndarray:
+    """
+    v5.1 内腔锐角/直角 V 型尖锐折槽截面剖面（Sharp/Acute Interior V-Crease Profile）。
+
+    - 在 r = 0 处形成高曲率尖锐 V 型谷底（eps ≈ 0.018，斜壁坡度达 35°~55°，对应内角约 65°~95° 锐角/直角！）；
+    - 在 r ≈ 0.78 处可叠加微幅冲压肩唇，在 r >= 1.0 处经 C2 阶跃平滑归零融入母面；
+    - 返回负向内凹位移（沿内壁指向内腔的法向反方向下切 depth_m），专用于内腔高复杂度折槽。
+    """
+    r_arr = np.abs(np.asarray(r, dtype=np.float64))
+    e = max(float(eps), 1e-4)
+    norm_s = float(np.sqrt(1.0 + e * e))
+    v_tip = np.maximum(0.0, 1.0 - np.sqrt(r_arr * r_arr + e * e) / norm_s)
+    outer_env = smoothstep_c2(1.0 - r_arr, 0.0, 0.34)
+    w_sh = wendland_c2(np.abs(r_arr - 0.78) / 0.22)
+    return -float(depth_m) * (v_tip * outer_env) + float(shoulder_amp_m) * w_sh
+
+
 class DomainWarper3D:
     """
     确定性 C∞ 三维多谐波域扭曲器（Deterministic Multi-Harmonic 3D Domain Warper）。
@@ -716,13 +738,41 @@ class UndulationSpec:
 
 
 @dataclass
+class SharpInteriorCreaseSpec:
+    """F7（v5.1）：内腔锐角/直角 V 型深折槽（仅作用于内腔壁面，构造高难尖锐内凹加工路径谷底）。"""
+
+    name: str
+    polyline: np.ndarray
+    preferred_normal: Optional[np.ndarray] = None
+    depth_m: float = 0.020
+    half_width_m: float = 0.032
+    shoulder_amp_m: float = 0.005
+    end_taper_m: float = 0.065
+    warp_amp_m: float = 0.010
+    eps: float = 0.018
+
+
+@dataclass
+class HighFreqInteriorCorrugationSpec:
+    """F8（v5.1）：内腔专属高频折纸/锐折微瓦楞场（短波长 60~130mm，严格内腔门控，绝不影响丝滑外表面！）。"""
+
+    seed: int
+    cavity_center: np.ndarray
+    amp_m: float = 0.014
+    wavelengths_m: Tuple[float, ...] = (0.122, 0.084, 0.062)
+    portal_clear_margin_m: float = 0.060
+
+
+@dataclass
 class MicroDetailPlan:
-    """单个程序化 3D 工件的完整 v5 工艺微细节配方。"""
+    """单个程序化 3D 工件的完整 v5 / v5.1 工艺微细节配方。"""
 
     hemming_beads: List[HemmingBeadSpec] = field(default_factory=list)
     stamped_channels: List[StampedChannelSpec] = field(default_factory=list)
     boss_dimples: List[OrganicBossDimpleSpec] = field(default_factory=list)
+    sharp_interior_creases: List[SharpInteriorCreaseSpec] = field(default_factory=list)
     undulation: Optional[UndulationSpec] = None
+    interior_corrugation: Optional[HighFreqInteriorCorrugationSpec] = None
     wall_thickness_m: float = 0.075
 
     @property
@@ -731,7 +781,9 @@ class MicroDetailPlan:
             len(self.hemming_beads)
             + len(self.stamped_channels)
             + len(self.boss_dimples)
+            + len(self.sharp_interior_creases)
             + (1 if self.undulation is not None else 0)
+            + (1 if self.interior_corrugation is not None else 0)
         )
 
 
@@ -853,17 +905,18 @@ def evaluate_micro_detail_field(
     portals: List[PortalSpec],
     warper: DomainWarper3D,
     detail_strength: float = 1.0,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    在顶点集上精确向量化评估 F1~F5 解析 C2 工艺微细节法向位移场。
+    在顶点集上精确向量化评估 F1~F8 工艺微细节法向位移场（外表面严守 C2，内腔支持高频尖锐/锐角细节）。
 
-    返回：(disp_vec (N, 3) 世界空间位移向量, active_mask (N,) bool 标记处于强细节区的顶点)
+    返回：(disp_vec (N, 3) 世界空间位移向量, active_mask (N,) bool 活跃微细节区, sharp_mask (N,) bool 需保锐内腔区)
     """
     n = len(verts)
     disp_vec = np.zeros((n, 3), dtype=np.float64)
     active_mask = np.zeros(n, dtype=bool)
+    sharp_mask = np.zeros(n, dtype=bool)
     if n == 0 or detail_strength <= 1e-6:
-        return disp_vec, active_mask
+        return disp_vec, active_mask, sharp_mask
 
     ds = float(detail_strength)
     u_margin = plan.undulation.portal_clear_margin_m if plan.undulation is not None else 0.055
@@ -1037,7 +1090,83 @@ def evaluate_micro_detail_field(
         d_und = (plan.undulation.amp_m * ds) * wave_norm * mask_wide * floor_gate
         disp_vec += d_und[:, None] * v_normals
 
-    return disp_vec, active_mask
+    # ------------------------------------------------------------------
+    # F7 (v5.1): 内腔锐角/直角 V 型尖锐折槽（Sharp Interior V-Creases）
+    # ------------------------------------------------------------------
+    for sc in plan.sharp_interior_creases:
+        poly = np.asarray(sc.polyline, dtype=np.float64)
+        if len(poly) < 2:
+            continue
+        pad = sc.half_width_m + sc.warp_amp_m + 0.045
+        bmin = poly.min(axis=0) - pad
+        bmax = poly.max(axis=0) + pad
+        cand = np.all((verts >= bmin[None, :]) & (verts <= bmax[None, :]), axis=1)
+        idx = np.nonzero(cand)[0]
+        if len(idx) == 0:
+            continue
+
+        pts_sub = verts[idx]
+        vn_sub = v_normals[idx]
+        pts_w = warper.warp(pts_sub, sc.warp_amp_m)
+        d_perp, s_par, L_tot = _project_points_to_polyline(pts_w, poly)
+        if L_tot < 1e-4:
+            continue
+
+        taper = min(sc.end_taper_m, 0.30 * L_tot)
+        len_env = smoothstep_c2(s_par, 0.0, taper) * smoothstep_c2(L_tot - s_par, 0.0, taper)
+        r_prof = d_perp / max(sc.half_width_m, 0.012)
+        prof = sharp_v_crease_profile(
+            r_prof,
+            depth_m=sc.depth_m * ds,
+            shoulder_amp_m=sc.shoulder_amp_m * ds,
+            eps=sc.eps,
+        ) * len_env
+
+        gate = _compute_side_gate(vn_sub, sc.preferred_normal) * mask_bore[idx]
+        d_val = prof * gate
+        disp_vec[idx] += d_val[:, None] * vn_sub
+        in_v = (r_prof < 1.20) & (gate > 0.15)
+        active_mask[idx] |= in_v
+        sharp_mask[idx] |= (r_prof < 0.72) & (gate > 0.25)
+
+    # ------------------------------------------------------------------
+    # F8 (v5.1): 内腔专属高频锐折微瓦楞场（仅在内壁生效，外表面严格归零！）
+    # ------------------------------------------------------------------
+    if plan.interior_corrugation is not None and plan.interior_corrugation.amp_m > 1e-6:
+        ic = plan.interior_corrugation
+        c_cav = np.asarray(ic.cavity_center, dtype=np.float64)
+        to_cav = c_cav[None, :] - verts
+        tc_norm = np.maximum(np.linalg.norm(to_cav, axis=1, keepdims=True), 1e-6)
+        to_cav_u = to_cav / tc_norm
+        # 严格内壁法向门控：仅当法向指向腔体内部时平滑开启，外表面 100% 为 0！
+        int_gate = smoothstep_c2(np.sum(v_normals * to_cav_u, axis=1), 0.12, 0.42)
+        if np.any(int_gate > 0.02):
+            _, mask_ic = compute_portal_throat_masks(verts, portals, undulation_margin_m=ic.portal_clear_margin_m)
+            ic_rng = np.random.default_rng(int(ic.seed) & 0x7FFFFFFF)
+            pts_ic = warper.warp(verts, amp_m=0.015)
+            fold_sum = np.zeros(n, dtype=np.float64)
+            w_ic = 0.0
+            for oi, wl in enumerate(ic.wavelengths_m):
+                k_mag = 2.0 * np.pi / max(0.04, float(wl))
+                weight = 0.68 ** oi
+                for _ in range(2):
+                    d_vec = ic_rng.normal(size=3)
+                    d_vec /= max(1e-8, float(np.linalg.norm(d_vec)))
+                    ph = float(ic_rng.uniform(0.0, 2.0 * np.pi))
+                    # 锐折三角/绝对值正弦波：产生高频率尖锐折谷与锐角微脊（波长 62~128mm！）
+                    tri_wave = 1.0 - 2.0 * np.abs(np.sin(0.5 * ((pts_ic @ d_vec) * k_mag + ph)))
+                    fold_sum += weight * tri_wave
+                    w_ic += weight
+            fold_norm = fold_sum / max(w_ic, 1e-6)
+            z_min_ic = float(np.min(verts[:, 2]))
+            fl_gate_ic = smoothstep_c2(verts[:, 2], z_min_ic + 0.05, z_min_ic + 0.20)
+            d_ic = (ic.amp_m * ds) * fold_norm * int_gate * mask_ic * fl_gate_ic
+            disp_vec += d_ic[:, None] * v_normals
+            strong_ic = (int_gate > 0.40) & (mask_ic > 0.40) & (np.abs(d_ic) > 0.0025)
+            active_mask |= strong_ic
+            sharp_mask |= strong_ic
+
+    return disp_vec, active_mask, sharp_mask
 
 
 # ============================================================================
@@ -1225,17 +1354,30 @@ def compute_surface_detail_audit(
             "num_mfg_features": int(num_mfg_features),
         }
 
-    # 1. 按边长加权的尖锐边（二面角 >= 55°）占比
+    # 1. 按边长加权的尖锐边（二面角 >= 55°）占比（全局 + 独立拆分外表面 vs 内腔表面！）
     adj_f = mesh.face_adjacency
     adj_e = mesh.face_adjacency_edges
+    ext_sharp_ratio = 0.0
+    int_sharp_ratio = 0.0
     if len(adj_f) > 0:
         fn = np.asarray(mesh.face_normals, dtype=np.float64)
         dots = np.clip(np.sum(fn[adj_f[:, 0]] * fn[adj_f[:, 1]], axis=1), -1.0, 1.0)
         angs_deg = np.rad2deg(np.arccos(dots))
         elens = np.linalg.norm(V[adj_e[:, 0]] - V[adj_e[:, 1]], axis=1)
         tot_el = float(np.sum(elens))
-        sharp_el = float(np.sum(elens[angs_deg >= 55.0]))
+        sharp_mask_e = angs_deg >= 55.0
+        sharp_el = float(np.sum(elens[sharp_mask_e]))
         sharp_ratio = sharp_el / max(tot_el, 1e-8)
+
+        # 区分外表面棱边（边中点法向背离工件中心）与内腔棱边（法向指向工件中心）
+        cen_bb = 0.5 * (V.min(axis=0) + V.max(axis=0))
+        e_mid = 0.5 * (V[adj_e[:, 0]] + V[adj_e[:, 1]])
+        e_nrm = 0.5 * (fn[adj_f[:, 0]] + fn[adj_f[:, 1]])
+        is_ext_e = np.sum(e_nrm * (e_mid - cen_bb[None, :]), axis=1) >= 0.0
+        ext_tot = float(np.sum(elens[is_ext_e]))
+        int_tot = float(np.sum(elens[~is_ext_e]))
+        ext_sharp_ratio = float(np.sum(elens[is_ext_e & sharp_mask_e])) / max(ext_tot, 1e-8) if ext_tot > 1e-6 else sharp_ratio
+        int_sharp_ratio = float(np.sum(elens[(~is_ext_e) & sharp_mask_e])) / max(int_tot, 1e-8) if int_tot > 1e-6 else 0.0
     else:
         sharp_ratio = 0.0
 
@@ -1269,6 +1411,8 @@ def compute_surface_detail_audit(
     return {
         "detail_displacement_rms_mm": round(rms_mm, 3),
         "sharp_edge_ratio": round(float(sharp_ratio), 5),
+        "exterior_sharp_edge_ratio": round(float(ext_sharp_ratio), 5),
+        "interior_sharp_edge_ratio": round(float(int_sharp_ratio), 5),
         "mean_curvature_p90": round(curv_p90, 3),
         "num_mfg_features": int(num_mfg_features),
     }
@@ -1285,7 +1429,7 @@ def apply_micro_details_to_mesh(
     max_faces: int = 76000,
 ) -> Tuple[trimesh.Trimesh, Dict[str, float]]:
     """
-    Stage 2 主入口：局部细节区红绿自适应细分 + 两步雅可比防自交解析 C2 位移 + 轻度 Taubin 精修。
+    Stage 2 主入口：局部细节区红绿自适应细分 + 两步雅可比防自交解析位移 + 外表 C2 抛光且内腔保锐。
 
     返回：(sculpted_mesh, detail_audit_stats)
     """
@@ -1296,10 +1440,10 @@ def apply_micro_details_to_mesh(
     warper = DomainWarper3D(seed=seed + 1337)
     ds = float(detail_strength)
 
-    # 1. 预识别活跃微细节区域并执行红绿协调局部细分（h ≈ 10~14 mm，绝不产生 T 裂缝！）
+    # 1. 预识别活跃微细节与内腔保锐区域并执行红绿协调局部细分（h ≈ 10~14 mm，绝不产生 T 裂缝！）
     for r_i in range(max(0, int(subdivide_rounds))):
         vn0 = _smooth_vertex_normals(mesh, iterations=2)
-        _, act_mask = evaluate_micro_detail_field(
+        _, act_mask, shp_mask0 = evaluate_micro_detail_field(
             np.asarray(mesh.vertices, dtype=np.float64),
             vn0,
             plan,
@@ -1307,11 +1451,12 @@ def apply_micro_details_to_mesh(
             warper,
             detail_strength=ds,
         )
-        if not np.any(act_mask):
+        sub_mask = act_mask | shp_mask0
+        if not np.any(sub_mask):
             break
         mesh = subdivide_active_detail_regions(
             mesh,
-            act_mask,
+            sub_mask,
             target_edge_m=target_edge_m * (0.85 ** r_i),
             max_faces=max_faces,
         )
@@ -1320,16 +1465,18 @@ def apply_micro_details_to_mesh(
     trimesh.smoothing.filter_taubin(mesh, lamb=0.28, nu=-0.295, iterations=3)
     mesh.fix_normals()
 
-    # 2. 两步雅可比防自交限幅法向流位移
+    # 2. 多步雅可比防自交限幅法向流位移（存在内腔 F7/F8 锐角细节时启用 3 步精细推进，确保深锐角 V 槽完整成型不坍塌！）
     v_init = np.asarray(mesh.vertices, dtype=np.float64).copy()
     z_floor_pin = float(np.min(v_init[:, 2]))
-    max_abs_disp = min(0.032 * max(ds, 0.5), 0.38 * max(plan.wall_thickness_m, 0.05))
+    has_sharp_int = bool(plan.sharp_interior_creases) or (plan.interior_corrugation is not None)
+    max_abs_disp = min((0.040 if has_sharp_int else 0.032) * max(ds, 0.5), 0.44 * max(plan.wall_thickness_m, 0.05))
+    final_sharp_mask = np.zeros(len(v_init), dtype=bool)
 
-    n_substeps = 2
+    n_substeps = 3 if has_sharp_int else 2
     for step_i in range(n_substeps):
         V_cur = np.asarray(mesh.vertices, dtype=np.float64)
-        vn_smooth = _smooth_vertex_normals(mesh, iterations=2)
-        raw_disp, _ = evaluate_micro_detail_field(
+        vn_smooth = _smooth_vertex_normals(mesh, iterations=1 if (has_sharp_int and step_i > 0) else 2)
+        raw_disp, _, shp_step = evaluate_micro_detail_field(
             V_cur,
             vn_smooth,
             plan,
@@ -1337,6 +1484,7 @@ def apply_micro_details_to_mesh(
             warper,
             detail_strength=ds,
         )
+        final_sharp_mask |= shp_step
         # 计算距目标总位移的当前子步增量
         target_pos = v_init + raw_disp
         # 严格限制偏离基壳的总幅度不超过壁厚安全上限
@@ -1345,13 +1493,13 @@ def apply_micro_details_to_mesh(
         tot_scale = np.minimum(1.0, max_abs_disp / np.maximum(tot_mag, 1e-9))
         target_pos = v_init + tot_delta * tot_scale
 
-        frac = 0.55 if step_i == 0 else 1.0
+        frac = (step_i + 1.0) / float(n_substeps)
         step_vec = (target_pos - V_cur) * frac
 
-        # 按局部邻接边长限幅防三角面翻转自交（|step| <= 0.44 * l_local）
+        # 按局部邻接边长限幅防三角面翻转自交（|step| <= 0.48 * l_local）
         l_local = _compute_local_edge_scale(mesh)
         step_mag = np.linalg.norm(step_vec, axis=1)
-        lim = np.maximum(0.008, 0.44 * l_local)
+        lim = np.maximum(0.008, (0.48 if has_sharp_int else 0.44) * l_local)
         clamp = np.minimum(1.0, lim / np.maximum(step_mag, 1e-9))
         step_vec *= clamp[:, None]
 
@@ -1359,8 +1507,13 @@ def apply_micro_details_to_mesh(
         pin_mask = smoothstep_c2(v_init[:, 2], z_floor_pin + 0.015, z_floor_pin + 0.08)
         mesh.vertices = V_cur + step_vec * pin_mask[:, None]
 
-    # 3. 极轻度保特征 Taubin 抛光（既保留所有 10~26 mm 工艺突起/凹槽，又保证 Cycles 高光丝滑连续！）
+    # 3. 轻度保特征 Taubin 抛光：外表面 C2 丝滑，内腔 sharp_mask 顶点保留 92% 锐利折角不抹平！
+    v_pre_polish = np.asarray(mesh.vertices, dtype=np.float64).copy()
     trimesh.smoothing.filter_taubin(mesh, lamb=0.16, nu=-0.168, iterations=2)
+    if np.any(final_sharp_mask):
+        v_pol = np.asarray(mesh.vertices, dtype=np.float64)
+        v_pol[final_sharp_mask] = 0.92 * v_pre_polish[final_sharp_mask] + 0.08 * v_pol[final_sharp_mask]
+        mesh.vertices = v_pol
     mesh.update_faces(mesh.nondegenerate_faces())
     mesh.remove_unreferenced_vertices()
     mesh.fix_normals()
@@ -1370,7 +1523,7 @@ def apply_micro_details_to_mesh(
         disp_mags = np.linalg.norm(np.asarray(mesh.vertices, dtype=np.float64) - v_init, axis=1)
     else:
         vn_f = _smooth_vertex_normals(mesh, iterations=1)
-        d_f, _ = evaluate_micro_detail_field(
+        d_f, _, _ = evaluate_micro_detail_field(
             np.asarray(mesh.vertices, dtype=np.float64), vn_f, plan, portals, warper, detail_strength=ds
         )
         disp_mags = np.linalg.norm(d_f, axis=1)

@@ -318,6 +318,121 @@ def generate_candidate_paths(
     next_id = 0
     cursor = 0
 
+    # ========================================================================
+    # Phase-0 (v5.1): 强制优先生成全模型内凹二面角/直角/锐角接缝候选池！
+    # 来源 1：CreaseSeamGraph 通用内凹走廊提取（真实白车身 + 程序化白车身 + 工业多腔 + 奇异体通用）；
+    # 来源 2：显式注册的内腔结构折角 InteriorCornerZone（含前机舱减震塔根部、顶盖纵梁、地板横梁、尾箱角）。
+    # ========================================================================
+    mandatory_raw_items: List[Tuple[np.ndarray, np.ndarray, np.ndarray, str, float]] = []
+    for m_pts, m_off, m_tz, m_zone, m_ang, _ in crease_graph.extract_mandatory_concave_seams(rng, max_seams=28):
+        mandatory_raw_items.append((m_pts, m_off, m_tz, m_zone, float(m_ang)))
+
+    for cz_item in (corner_zones or []):
+        if not cz_item.is_interior:
+            continue
+        zk = _classify_corner_zone(cz_item, body_min, body_max)
+        p_seq = [np.asarray(cz_item.p0, dtype=np.float64)]
+        if cz_item.l_bend_point is not None:
+            p_seq.append(np.asarray(cz_item.l_bend_point, dtype=np.float64))
+        p_seq.append(np.asarray(cz_item.p1, dtype=np.float64))
+        seg_pts_list = []
+        for k_s in range(len(p_seq) - 1):
+            dl = float(np.linalg.norm(p_seq[k_s + 1] - p_seq[k_s]))
+            ns = max(4, int(np.ceil(dl / max(step_m, 0.032))))
+            ts = np.linspace(0.0, 1.0, ns + 1)
+            ch = p_seq[k_s][None, :] + ts[:, None] * (p_seq[k_s + 1] - p_seq[k_s])[None, :]
+            seg_pts_list.append(ch if k_s == 0 else ch[1:])
+        cz_pts = np.vstack(seg_pts_list)
+        bis = np.asarray(cz_item.bisector_in, dtype=np.float64)
+        bis /= max(1e-8, float(np.linalg.norm(bis)))
+        cz_off = np.tile(bis[None, :], (len(cz_pts), 1))
+        mandatory_raw_items.append((cz_pts, cz_off, -cz_off, zk, 88.0))
+
+    mandatory_pts_dedup: List[np.ndarray] = []
+    for raw_m, off_m, tz_m, z_m, ang_m in mandatory_raw_items:
+        try:
+            standoff_m = float(rng.uniform(0.034, 0.044))
+            if visual_mesh is not None and len(visual_mesh.faces) > 0:
+                sn_m = snap_and_verify_surface_seam(
+                    raw_m, off_m, surf_helper, wp_collider, target_standoff_m=standoff_m, max_allowed_dist_m=0.074
+                )
+                if sn_m is None:
+                    continue
+                sp_m, asd_m = sn_m
+                if len(sp_m) != len(tz_m):
+                    idx_i = np.linspace(0, len(tz_m) - 1, len(sp_m)).round().astype(int)
+                    tz_m = tz_m[idx_i].copy()
+            else:
+                sp_m = raw_m
+                asd_m = standoff_m
+
+            if float(np.min(np.linalg.norm(sp_m[:, None, :] - base_positions[None, :, :], axis=2))) < 0.38:
+                continue
+
+            mid_m = sp_m[len(sp_m) // 2]
+            ph_m = _best_portal_approach_dir(mid_m, portals_list, wp_collider, cav_center, want_cross_body=False) if portals_list else None
+            p_id_m = -1
+            if ph_m is not None:
+                v_ph, p_id_m = ph_m
+                tz_m = tz_m - 0.16 * v_ph[None, :]
+                tz_m /= np.maximum(np.linalg.norm(tz_m, axis=1, keepdims=True), 1e-8)
+                app_m = v_ph
+            else:
+                app_m = cav_center - mid_m
+
+            pts_m, quats_m, arc_m = resample_and_orient_seam(
+                sp_m, tz_m, step_m=step_m, roll_offset_rad=0.0, approach_hint_dir=app_m
+            )
+            len_m = float(arc_m[-1])
+            if len(pts_m) < 5 or len_m < 0.20 or len_m > 2.50:
+                continue
+
+            # 强制内凹接缝内部空间去重（避免同一接缝重复生成两条完全重合的候选）
+            if mandatory_pts_dedup:
+                ex_m = np.vstack(mandatory_pts_dedup)
+                st_m = max(1, len(pts_m) // 10)
+                dm_m = np.min(np.linalg.norm(ex_m[None, :, :] - pts_m[::st_m, None, :], axis=2), axis=1)
+                if float(np.mean(dm_m < 0.08)) > 0.62:
+                    continue
+
+            if visual_mesh is not None and len(visual_mesh.faces) > 0:
+                df_m, _, _ = surf_helper.nearest_surface(pts_m)
+                asd_m = float(np.mean(df_m))
+                if asd_m > 0.072:
+                    continue
+
+            tier_m = classify_length_tier(len_m)
+            shape_m, _, _, _ = classify_path_morphology(pts_m)
+            meta_m = TargetPathMeta(
+                path_id=next_id,
+                path_type=("interior_surface_handoff_seam" if len_m >= 0.70 else "deep_corner_pocket_seam"),
+                reachability_mode="narrow_corridor",
+                num_waypoints=len(pts_m),
+                total_length_m=len_m,
+                standoff_m=float(standoff_m),
+                max_feed_speed_mps=float(rng.uniform(0.18, 0.34)),
+                portal_id=int(p_id_m),
+                entry_portal_id=-1,
+                is_interior=True,
+                is_cross_body=False,
+                is_corner_seam=True,
+                surface_standoff_actual_m=float(asd_m),
+                corridor_survival_rate=1.0,
+                surface_zone=z_m if z_m in SURFACE_ZONES else "interior_floor_corner",
+                length_tier=tier_m,
+                shape_class=shape_m,
+                is_crease_seam=True,
+                is_mandatory_concave_seam=True,
+                concave_angle_deg=float(ang_m),
+                bidirectional=True,
+                splittable=True,
+            )
+            paths.append(TargetPath(meta=meta_m, positions=pts_m, quaternions_xyzw=quats_m, arc_lengths=arc_m))
+            mandatory_pts_dedup.append(pts_m[:: max(1, len(pts_m) // 10)].copy())
+            next_id += 1
+        except Exception:
+            continue
+
     for tier, zname in plan_items:
         is_interior = zname in INTERIOR_ZONES
         lo_len, hi_len = LENGTH_TIER_BOUNDS[tier]

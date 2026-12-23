@@ -1,0 +1,128 @@
+# MP3D-Synth v5.1 强制内凹接缝路径 + 内腔高频尖锐/锐角微细节 12 例审阅原型配置
+# 核心升级：
+# 1. Phase-0 通用法向免疫内凹二面角探测 + 跨横梁翻越追踪：在全部 4 款真实白车身 + 8 款程序化工件上，
+#    强制优先在车顶边梁、底板-门槛跨横梁接缝、防火墙/机舱减震塔根部、后备箱 U 型底角及奇异体锐角折肋谷底生成路径，
+#    再严格沿用既有 L4->L3->L2->L1 六区规则补足其余路径；
+# 2. 外表面保持丝滑 C2，内腔叠加 F7 锐角 V 型深折槽 + F8 高频微瓦楞（波长 62~128mm）+ 奇异体高频锐折肋与环框；
+# 3. 导出 .blend 自带 Solid 模式全彩显示色 + 独立 Mandatory_Concave_Seams 翡翠绿高亮图层，开箱即审！
+dataset_name: "mp3d_v5_1_prototype_12"
+output_dir: "datasets/mp3d_v5_1_prototype_12"
+base_seed: 20261201
+workers: 12
+max_retries_per_scene: 8
+
+path_step_m: 0.036
+traj_dt_s: 0.035
+coacd_threshold: 0.068
+coacd_max_hulls: 64
+sdf_grid_resolution: 84
+real_robot_ratio: 0.75
+min_required_paths: 100
+enable_v5_micro_details: true
+detail_strength: 1.0
+
+splits:
+  train: 12
+  val: 0
+  test: 0
+
+topology_families:
+  automotive_biw: 0.50
+  industrial_csg: 0.25
+  exotic_topology: 0.25
+
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [102, 136]
+    handoff_path_ratio: [0.15, 0.28]
+    free_space_path_ratio: [0.06, 0.10]
+    multi_mode_ratio: 0.25
+    clearance_m: [0.016, 0.040]
+    baffle_count: [2, 4]
+    max_interior_j123_span_rad: 0.78
+
+explicit_scenes:
+  # ---- 4 款真实汽车白车身（通用内凹二面角检测强制锁定顶梁/门槛跨横梁/防火墙/尾箱 U 缝！）----
+  - scene_id: "scene_00000"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [4, 4]
+    num_paths: [110, 134]
+    min_required_paths: 105
+  - scene_id: "scene_00001"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [4, 4]
+    num_paths: [108, 130]
+    min_required_paths: 102
+  - scene_id: "scene_00002"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [3, 4]
+    num_paths: [104, 126]
+    min_required_paths: 100
+  - scene_id: "scene_00003"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_camry_sedan"
+    num_robots: [4, 5]
+    num_paths: [110, 134]
+    min_required_paths: 105
+
+  # ---- 2 款 v5.1 一体化流线白车身（外 C2 内锐角 + 前机舱/地板跨横梁/顶梁强制内凹缝）----
+  - scene_id: "scene_00004"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [3, 4]
+    num_paths: [106, 128]
+    min_required_paths: 100
+  - scene_id: "scene_00005"
+    topology_family: "automotive_biw"
+    topology_subtype: "van_frame"
+    num_robots: [4, 5]
+    num_paths: [110, 134]
+    min_required_paths: 102
+
+  # ---- 3 款 v5.1 工业多腔体（外 C2 + 内斜角锐角角撑 + F7/F8 高频内凹缝）----
+  - scene_id: "scene_00006"
+    topology_family: "industrial_csg"
+    topology_subtype: "fuselage_bulkhead"
+    num_robots: [4, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00007"
+    topology_family: "industrial_csg"
+    topology_subtype: "multi_chamber_vault"
+    num_robots: [3, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00008"
+    topology_family: "industrial_csg"
+    topology_subtype: "flanged_pressure_hull"
+    num_robots: [3, 5]
+    num_paths: [102, 124]
+    min_required_paths: 100
+
+  # ---- 3 款 v5.1 封闭奇异体（打破光滑蛋壳：内腔高频锐折肋 + 阶梯环框 + F7/F8 锐角内缝！）----
+  - scene_id: "scene_00009"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    seed: 20261299
+    num_robots: [3, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00010"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    seed: 20261357
+    num_robots: [4, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00011"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    seed: 20261423
+    num_robots: [3, 5]
+    num_paths: [100, 120]
+    min_required_paths: 100

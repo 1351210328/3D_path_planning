@@ -126,6 +126,10 @@ def _make_pbr_material(
     alpha: float = 1.0,
 ) -> bpy.types.Material:
     mat = bpy.data.materials.new(name=name)
+    # 同步写入 Viewport Solid 模式显示色，让用户在 Blender 默认实体视图中打开 .blend 立刻呈现全彩！
+    mat.diffuse_color = (float(rgba[0]), float(rgba[1]), float(rgba[2]), float(alpha))
+    mat.metallic = float(metallic)
+    mat.roughness = float(roughness)
     mat.use_nodes = True
     nt = mat.node_tree
     bsdf = nt.nodes.get("Principled BSDF")
@@ -159,6 +163,7 @@ def _setup_studio_world_and_floor(wp_center: np.ndarray, wp_radius: float) -> No
     floor_obj.name = "Workshop_Floor"
 
     mat = bpy.data.materials.new("Mat_Workshop_Floor")
+    mat.diffuse_color = (0.15, 0.18, 0.23, 1.0)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
@@ -563,9 +568,32 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
 
 
 def _build_target_paths(payload: dict) -> None:
-    """将全部 6-DoF 目标加工路径按六大语义表面区 + 骨干长缝（L4 >= 1.0m 加粗高亮）合并为高效发光曲线对象！"""
+    """
+    将全部 6-DoF 目标加工路径分为两个清晰 Outliner 图层构建：
+    1. `Mandatory_Concave_Seams`（v5.1 翡翠绿加粗高亮）：Phase-0 强制优先生成的内凹直角/锐角接缝；
+    2. `Target_Paths`：其余按六大语义表面区 + L4 骨干长缝着色的常规路径。
+    """
+    mand_coll = bpy.data.collections.new("Mandatory_Concave_Seams")
+    bpy.context.scene.collection.children.link(mand_coll)
     paths_coll = bpy.data.collections.new("Target_Paths")
     bpy.context.scene.collection.children.link(paths_coll)
+
+    # Phase-0 强制内凹接缝专属亮翡翠绿材质（直观呼应用户手绘绿色接缝标注！）
+    mand_rgba = (0.02, 0.96, 0.36, 1.0)
+    mat_mand_std = _make_pbr_material(
+        "Mat_Mandatory_Concave_Std", mand_rgba, metallic=0.04, roughness=0.14, emission_strength=5.6
+    )
+    mat_mand_l4 = _make_pbr_material(
+        "Mat_Mandatory_Concave_L4", mand_rgba, metallic=0.04, roughness=0.10, emission_strength=7.2
+    )
+    cd_mand_std = bpy.data.curves.new(name="Mandatory_Concave_Standard", type="CURVE")
+    cd_mand_std.dimensions = "3D"
+    cd_mand_std.bevel_depth = 0.0112
+    cd_mand_std.bevel_resolution = 3
+    cd_mand_l4 = bpy.data.curves.new(name="Mandatory_Concave_L4Backbone", type="CURVE")
+    cd_mand_l4.dimensions = "3D"
+    cd_mand_l4.bevel_depth = 0.0148
+    cd_mand_l4.bevel_resolution = 3
 
     mats: Dict[str, bpy.types.Material] = {}
     curves_by_key: Dict[Tuple[str, bool], bpy.types.Curve] = {}
@@ -591,13 +619,24 @@ def _build_target_paths(payload: dict) -> None:
         if zname not in ZONE_COLORS_RGBA:
             zname = "interior_side_wall"
         is_l4 = (str(pmeta.get("length_tier", "")) == "L4_backbone") or (float(pmeta.get("total_length_m", 0.0)) >= 0.98)
+        is_mand = bool(pmeta.get("is_mandatory_concave_seam", False))
         pts = payload[f"path_{pid}_pos"]
         if len(pts) < 2:
             continue
-        spline = curves_by_key[(zname, is_l4)].splines.new("POLY")
+        target_cd = (cd_mand_l4 if is_l4 else cd_mand_std) if is_mand else curves_by_key[(zname, is_l4)]
+        spline = target_cd.splines.new("POLY")
         spline.points.add(len(pts) - 1)
         for k, pt in enumerate(pts):
             spline.points[k].co = (float(pt[0]), float(pt[1]), float(pt[2]), 1.0)
+
+    if len(cd_mand_std.splines) > 0:
+        obj_ms = bpy.data.objects.new("MandatoryConcave_Standard", cd_mand_std)
+        mand_coll.objects.link(obj_ms)
+        obj_ms.data.materials.append(mat_mand_std)
+    if len(cd_mand_l4.splines) > 0:
+        obj_ml = bpy.data.objects.new("MandatoryConcave_L4", cd_mand_l4)
+        mand_coll.objects.link(obj_ml)
+        obj_ml.data.materials.append(mat_mand_l4)
 
     for (zname, is_l4), cd in curves_by_key.items():
         if len(cd.splines) == 0:
@@ -711,11 +750,11 @@ def main() -> None:
     scene.render.filepath = str(views_dir / "view4_portal_closeup.png")
     bpy.ops.render.render(write_still=True)
 
-    # 可选 v5 专属无遮挡金属掠射光微细节特写四连图（隐藏机械臂与路径，专门检视 C2 包边/端凹/滑轨槽/曲率过渡！）
+    # 可选 v5/v5.1 专属无遮挡金属掠射光微细节特写四连图（隐藏机械臂与路径，专门检视 C2 包边/端凹/内腔高频锐角微细节！）
     if args.detail_closeup:
         hidden_colls = []
         for coll in bpy.data.collections:
-            if coll.name.startswith("Robot_") or coll.name == "Target_Paths":
+            if coll.name.startswith("Robot_") or coll.name in ("Target_Paths", "Mandatory_Concave_Seams"):
                 coll.hide_render = True
                 hidden_colls.append(coll)
 
@@ -760,14 +799,19 @@ def main() -> None:
             (float(hem_tgt[0]), float(hem_tgt[1]), float(hem_tgt[2])),
             lens=52.0,
         )
-        # Detail 3: 内腔底板座椅滑轨凹槽 / 导轨槽 & C2 内圆角高俯视特写
-        flr_tgt = (float(wp_center[0]), float(wp_center[1] - 0.12 * hy_w), float(wp_min[2] + 0.36 * wp_ext[2]))
-        c_d3 = _create_camera(
-            "Cam_Detail_FloorChannel",
-            (float(wp_center[0] + 0.48 * hx_w), float(wp_min[1] - 0.85), float(wp_max[2] + 1.28)),
-            flr_tgt,
-            lens=46.0,
-        )
+        # Detail 3: 内腔底板座椅滑轨凹槽 / 奇异体内腔高频锐折肋特写
+        if "detail_cav_target" in payload and "detail_cav_cam" in payload:
+            flr_tgt = tuple(float(v) for v in payload["detail_cav_target"])
+            flr_cam = tuple(float(v) for v in payload["detail_cav_cam"])
+            c_d3 = _create_camera("Cam_Detail_FloorChannel", flr_cam, flr_tgt, lens=42.0)
+        else:
+            flr_tgt = (float(wp_center[0]), float(wp_center[1] - 0.12 * hy_w), float(wp_min[2] + 0.36 * wp_ext[2]))
+            c_d3 = _create_camera(
+                "Cam_Detail_FloorChannel",
+                (float(wp_center[0] + 0.48 * hx_w), float(wp_min[1] - 0.85), float(wp_max[2] + 1.28)),
+                flr_tgt,
+                lens=46.0,
+            )
         # Detail 4: 侧围腰线/轮拱/凸台压窝掠射光微起伏特写
         flank_tgt = (float(wp_center[0] - 0.18 * hx_w), float(wp_min[1] + 0.05), float(wp_center[2] + 0.02 * hz_w))
         c_d4 = _create_camera(

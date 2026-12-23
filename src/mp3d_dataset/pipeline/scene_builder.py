@@ -284,6 +284,7 @@ def build_single_scene(
         l3_int_cnt = 0
         non_str_len_sum = 0.0
         crease_cnt = 0
+        mandatory_concave_cnt = 0
         for sp_p in plan.selected_paths:
             pl = float(sp_p.meta.total_length_m)
             tot_len_all += pl
@@ -302,12 +303,15 @@ def build_single_scene(
                 non_str_len_sum += pl
             if sp_p.meta.is_crease_seam:
                 crease_cnt += 1
+            if getattr(sp_p.meta, "is_mandatory_concave_seam", False):
+                mandatory_concave_cnt += 1
 
         l4_ratio = l4_len_sum / max(tot_len_all, 1e-6)
         l4_int_ratio = l4_int_cnt / max(1, tier_cnts["L4_backbone"])
         l3_int_ratio = l3_int_cnt / max(1, tier_cnts["L3_long"])
         non_str_ratio = non_str_len_sum / max(tot_len_all, 1e-6)
         crease_ratio = crease_cnt / max(1, len(plan.selected_paths))
+        mandatory_concave_ratio = mandatory_concave_cnt / max(1, len(plan.selected_paths))
 
         if len(plan.selected_paths) >= 80 and attempt < cfg.max_retries - 2:
             min_l4_req = 3 if cfg.topology_family == "exotic_topology" else 4
@@ -444,16 +448,20 @@ def build_single_scene(
             shape_class_counts=dict(shape_cnts),
             detail_displacement_rms_mm=float(detail_audit.get("detail_displacement_rms_mm", 0.0)),
             sharp_edge_ratio=float(detail_audit.get("sharp_edge_ratio", 0.0)),
+            exterior_sharp_edge_ratio=float(detail_audit.get("exterior_sharp_edge_ratio", 0.0)),
+            interior_sharp_edge_ratio=float(detail_audit.get("interior_sharp_edge_ratio", 0.0)),
             mean_curvature_p90=float(detail_audit.get("mean_curvature_p90", 0.0)),
             num_mfg_features=int(detail_audit.get("num_mfg_features", 0)),
-            schema_version="5.0" if cfg.enable_v5_micro_details else "4.2",
+            num_mandatory_concave_paths=int(mandatory_concave_cnt),
+            concave_dihedral_seam_ratio=round(float(mandatory_concave_ratio), 4),
+            schema_version="5.1" if cfg.enable_v5_micro_details else "4.2",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)
         return (
             True,
             meta,
-            f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, len={tot_len_all:.1f}m, L4={tier_cnts['L4_backbone']}[int:{l4_int_cnt}], L3_int={l3_int_ratio*100:.0f}%, non_str={non_str_ratio*100:.0f}%, crease={crease_ratio*100:.0f}%, real_robots={real_cad_count}/{n_robots})",
+            f"ok (attempts={attempt + 1}, paths={len(plan.selected_paths)}, mand_concave={mandatory_concave_cnt}, len={tot_len_all:.1f}m, L4={tier_cnts['L4_backbone']}[int:{l4_int_cnt}], L3_int={l3_int_ratio*100:.0f}%, non_str={non_str_ratio*100:.0f}%, crease={crease_ratio*100:.0f}%, real_robots={real_cad_count}/{n_robots})",
         )
 
     if scene_dir.exists():

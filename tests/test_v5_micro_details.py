@@ -7,10 +7,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import trimesh
+
 from mp3d_dataset.geometry.automotive import generate_automotive_shell
 from mp3d_dataset.geometry.exotic_sdf import generate_exotic_shell
 from mp3d_dataset.geometry.industrial_csg import generate_industrial_shell
 from mp3d_dataset.geometry.micro_details import (
+    sharp_v_crease_profile,
     smax_c2,
     smin_c2,
     smoothstep_c2,
@@ -22,6 +25,7 @@ from mp3d_dataset.paths.guide_manifolds import sample_guide_workspace
 from mp3d_dataset.paths.surface_seams import SurfaceQueryHelper
 from mp3d_dataset.pipeline.scene_builder import SceneBuildConfig, build_single_scene
 from mp3d_dataset.pipeline.verifier import verify_scene_from_disk
+from mp3d_dataset.witness.collision import WorkpieceCoalCollider
 
 
 def _assert_c2_smooth_1d(fn, xs: np.ndarray, tol_d1: float = 1e-2, tol_d2: float = 0.25) -> None:
@@ -53,6 +57,10 @@ def test_c2_mathematical_continuity_all_kernels() -> None:
     assert float(stamped_trough_profile_c2(0.72, -0.022, 0.006)) > 0.0005
     assert abs(float(stamped_trough_profile_c2(1.0, -0.022, 0.006))) < 1e-12
 
+    # v5.1 校验锐角 V 型折槽剖面在谷底形成清晰尖锐凹槽且在边界归零
+    assert float(sharp_v_crease_profile(0.0, depth_m=0.022, shoulder_amp_m=0.005)) < -0.020
+    assert abs(float(sharp_v_crease_profile(1.0, depth_m=0.022, shoulder_amp_m=0.005))) < 1e-12
+
 
 def test_v5_vs_v4_ablation_sharp_edges_and_detail_spectrum() -> None:
     """定量消融对比：v5 相对 v4.2 直角箱体在白车身与工业 CSG 上锐角边占比骤降 >80% 且具真实微细节幅值。"""
@@ -82,13 +90,14 @@ def test_v5_vs_v4_ablation_sharp_edges_and_detail_spectrum() -> None:
         assert len(hulls_v5) >= 8 and len(portals_v5) >= 3 and len(corners_v5) >= 8
         assert 14000 <= len(mesh_v5.faces) <= 88000, f"{fam}/{st} 面数超预期: {len(mesh_v5.faces)}"
         assert np.all(np.isfinite(mesh_v5.vertices))
-        # 锐角硬棱边占比大幅下降（v4.2 箱体 >= 25% -> v5 光滑 C2 壳体 < 3%！）
+        # 外表面保持极度丝滑 C2（相对 v4.2 箱体锐角边骤降 > 80%），同时允许内腔出现受控锐角细节！
         assert audit_v4["sharp_edge_ratio"] > 0.15
-        assert audit_v5["sharp_edge_ratio"] < audit_v4["sharp_edge_ratio"] * 0.20, (
-            f"{fam}/{st} 锐角边未显著消除: v4={audit_v4['sharp_edge_ratio']:.4f}, v5={audit_v5['sharp_edge_ratio']:.4f}"
+        assert audit_v5["exterior_sharp_edge_ratio"] < audit_v4["sharp_edge_ratio"] * 0.22, (
+            f"{fam}/{st} 外表面锐角边未显著消除: v4={audit_v4['sharp_edge_ratio']:.4f}, "
+            f"v5_ext={audit_v5['exterior_sharp_edge_ratio']:.4f}"
         )
-        assert 2.6 <= audit_v5["detail_displacement_rms_mm"] <= 22.0
-        assert audit_v5["num_mfg_features"] >= 14
+        assert 2.6 <= audit_v5["detail_displacement_rms_mm"] <= 24.0
+        assert audit_v5["num_mfg_features"] >= 16
 
 
 @pytest.mark.parametrize(
@@ -138,8 +147,40 @@ def test_v5_exotic_micro_sculpting_preserves_tight_openings() -> None:
     assert audit["num_mfg_features"] >= 15
 
 
+def test_v5_1_universal_concave_dihedral_detector() -> None:
+    """验证 v5.1 切平面双射线内凹二面角探测算子精准命中 90° 内凹槽角、拒绝凸角并提取强制内凹接缝。"""
+    from mp3d_dataset.geometry.anti_imprint import manifold_box, manifold_to_trimesh
+
+    # 用布尔差集构造真实水密焊接的开放式 U 型槽（外表面全为 270° 凸角，内底与两侧/前壁构成严格 90° 内凹接缝！）
+    outer = manifold_box(np.array([-1.0, -0.70, 0.50]), np.array([1.0, 0.70, 1.30]))
+    inner = manifold_box(np.array([-1.1, -0.60, 0.60]), np.array([0.90, 0.60, 1.40]))
+    mesh = manifold_to_trimesh(outer - inner)
+
+    wp_col = WorkpieceCoalCollider.from_trimesh(mesh)
+    sh = SurfaceQueryHelper(mesh, num_samples=12000, seed=42)
+    rng = np.random.default_rng(42)
+    cg = CreaseSeamGraph(
+        mesh=mesh,
+        surf_helper=sh,
+        body_min=mesh.bounds[0],
+        body_max=mesh.bounds[1],
+        portals=[],
+        wp_collider=wp_col,
+        rng=rng,
+    )
+    assert len(cg.concave_entries) >= 35, f"未能检测到足够内凹直角接缝节点: {len(cg.concave_entries)}"
+    conc_angles = [cg.entries[e].concave_angle_deg for e in cg.concave_entries]
+    assert float(np.median(conc_angles)) <= 105.0, f"内凹角估计偏大: median={np.median(conc_angles):.1f}°"
+    # 确认没有把外表面简单凸角误判为内凹接缝
+    ext_simple_conc = [e for e in cg.concave_entries if cg.entries[e].zone == "simple_accessible_seam"]
+    assert len(ext_simple_conc) == 0, f"外凸简单边被误判为内凹接缝: {len(ext_simple_conc)}"
+
+    seams = cg.extract_mandatory_concave_seams(rng, max_seams=12)
+    assert len(seams) >= 3, f"强制内凹接缝提取不足: {len(seams)}"
+
+
 def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
-    """对 v5 一体化程序化白车身（sports_coupe_biw）执行完整端到端生成与零信任 BVH 校验。"""
+    """对 v5.1 一体化程序化白车身（sports_coupe_biw）执行完整端到端生成与零信任 BVH 校验。"""
     cfg = SceneBuildConfig(
         scene_id="scene_v5_e2e_coupe",
         split="train",
@@ -163,11 +204,12 @@ def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
         max_retries=6,
     )
     ok, meta, msg = build_single_scene(cfg, tmp_path)
-    assert ok and meta is not None, f"v5 程序化白车身端到端构建失败: {msg}"
+    assert ok and meta is not None, f"v5.1 程序化白车身端到端构建失败: {msg}"
     ver = verify_scene_from_disk(tmp_path / "train" / cfg.scene_id, collision_mode="bvh")
-    assert ver.passed, f"v5 零信任终检未通过: {ver.failure_reasons}"
+    assert ver.passed, f"v5.1 零信任终检未通过: {ver.failure_reasons}"
     assert ver.workpiece_collisions == 0 and ver.self_collisions == 0
-    assert meta.schema_version == "5.0"
-    assert meta.num_mfg_features >= 15
+    assert meta.schema_version == "5.1"
+    assert meta.num_mfg_features >= 16
+    assert meta.num_mandatory_concave_paths >= 3
     assert meta.detail_displacement_rms_mm >= 3.0
-    assert meta.sharp_edge_ratio < 0.04
+    assert meta.exterior_sharp_edge_ratio < 0.04

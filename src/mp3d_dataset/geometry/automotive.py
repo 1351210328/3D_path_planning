@@ -31,9 +31,11 @@ from .anti_imprint import manifold_box, manifold_to_hull_pair, manifold_to_trime
 from .micro_details import (
     C2VoxelSculptor,
     HemmingBeadSpec,
+    HighFreqInteriorCorrugationSpec,
     MacroCrowningWarp,
     MicroDetailPlan,
     OrganicBossDimpleSpec,
+    SharpInteriorCreaseSpec,
     StampedChannelSpec,
     UndulationSpec,
     apply_micro_details_to_mesh,
@@ -352,43 +354,45 @@ def generate_automotive_shell(
         pad_extra=0.09,
     )
 
-    # 1.2 真实白车身内部结构件（全部 C2 熔接，绝无直角硬块！）
-    # (a) 中央传动/电池通道脊梁（圆润 C2 脊背）
+    # 1.2 真实白车身内部结构件（外表面保持丝滑 C2，内腔折角收紧至 12~16mm 清晰直角/锐角内缝！）
+    # (a) 中央传动/电池通道脊梁
     sculptor.add_round_box(
         np.array([x_trunk + 0.04, -0.145, z_floor + wt - 0.01]),
-        np.array([x_firewall, 0.145, z_floor + wt + 0.145]),
-        r_edge=0.045,
-        k_smooth=0.036,
+        np.array([x_firewall, 0.145, z_floor + wt + 0.155]),
+        r_edge=0.022,
+        k_smooth=0.016,
     )
-    # (b) 地板前后座椅横向加强梁（高度 65mm，圆角低矮冲压横梁，既强化底板细节又丰富内底折角）
+    # (b) 地板前后座椅横向加强梁（高度 78mm，清晰直角冲压台阶横梁，复刻真实白车身门槛-横梁翻越接缝！）
+    floor_cb_xs: List[float] = []
     for x_cb in [x_b_pillar + 0.34, x_b_pillar - 0.32]:
         if x_trunk + 0.18 < x_cb < x_firewall - 0.18:
+            floor_cb_xs.append(float(x_cb))
             sculptor.add_round_box(
-                np.array([x_cb - 0.055, -hy + wt + 0.02, z_floor + wt - 0.01]),
-                np.array([x_cb + 0.055, hy - wt - 0.02, z_floor + wt + 0.068]),
-                r_edge=0.022,
-                k_smooth=0.026,
+                np.array([x_cb - 0.055, -hy + wt + 0.01, z_floor + wt - 0.01]),
+                np.array([x_cb + 0.055, hy - wt - 0.01, z_floor + wt + 0.078]),
+                r_edge=0.012,
+                k_smooth=0.012,
             )
-    # (c) 车顶中部横向冲压加强弓梁（与真实 NIO Hercules 车顶横梁一致，制造顶部双侧内角口袋！）
+    # (c) 车顶中部横向冲压加强弓梁（与真实 NIO Hercules 车顶横梁一致，制造顶部双侧直角内角口袋！）
     sculptor.add_round_box(
-        np.array([x_b_pillar - 0.075, -hy_roof + 0.03, z_roof - wt - 0.080]),
+        np.array([x_b_pillar - 0.075, -hy_roof + 0.03, z_roof - wt - 0.082]),
         np.array([x_b_pillar + 0.075, hy_roof - 0.03, z_roof - 0.005]),
-        r_edge=0.024,
-        k_smooth=0.030,
+        r_edge=0.014,
+        k_smooth=0.015,
     )
     # (d) 仪表台内横梁（Cross-Car Beam，光滑圆形/圆角横梁）
     sculptor.add_capsule(
         np.array([x_firewall - wt - 0.08, -hy + wt + 0.04, z_belt - 0.05]),
         np.array([x_firewall - wt - 0.08, hy - wt - 0.04, z_belt - 0.05]),
         radius=0.045,
-        k_smooth=0.030,
+        k_smooth=0.020,
     )
-    # (e) 前防火墙隔板（分隔开放式前机舱与乘员舱，中央带圆润通孔）
+    # (e) 前防火墙隔板（分隔开放式前机舱与乘员舱，底部交界收紧至 14mm 清晰直角接缝！）
     sculptor.add_round_box(
         np.array([x_firewall - 0.5 * wt, -hy + 0.02, z_floor + 0.01]),
         np.array([x_firewall + 0.5 * wt, hy - 0.02, z_hood - 0.01]),
-        r_edge=0.016,
-        k_smooth=0.032,
+        r_edge=0.012,
+        k_smooth=0.014,
     )
     sculptor.subtract_cylinder_tunnel(
         center=np.array([x_firewall, 0.0, 0.5 * (z_floor + z_hood) - 0.02]),
@@ -941,6 +945,42 @@ def generate_automotive_shell(
                 corner_side=[0.0, float(side), 0.0], is_interior=False, prefer_cross_body=False,
             )
         )
+        # v5.1 强制内凹接缝 1：贯穿前后车顶内边梁纵缝（对齐图1 NIO Hercules 左右顶盖边梁绿线！）
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_roof_cant_rail_long",
+                p0=[float(x_roof_r + 0.06), float(side * (hy_roof - 0.05)), float(z_rf_in)],
+                p1=[float(x_roof_f - 0.06), float(side * (hy_roof - 0.05)), float(z_rf_in)],
+                bisector_in=[0.0, float(-side * 0.707), -0.707], wall_normal_a=[0.0, float(-side), 0.0], wall_normal_b=[0.0, 0.0, -1.0],
+                corner_side=[0.0, float(side), 0.0], is_interior=True, prefer_cross_body=True,
+            )
+        )
+        # v5.1 强制内凹接缝 2：开放式前机舱减震器塔根部 -> 防火墙底角 L 型内凹缝（对齐图4 跑车前机舱绿线！）
+        y_eng_in = hy - 0.24
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_{stag}_engbay_floor_L_corner",
+                p0=[float(hx - 0.16), float(side * y_eng_in), float(z_fl_in)],
+                p1=[float(x_firewall + 0.5 * wt + 0.02), float(side * 0.22), float(z_fl_in)],
+                l_bend_point=[float(x_firewall + 0.5 * wt + 0.02), float(side * y_eng_in), float(z_fl_in)],
+                bisector_in=[0.577, float(-side * 0.577), 0.577], wall_normal_a=[1.0, 0.0, 0.0], wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, float(side), 0.0], is_interior=True, prefer_cross_body=False,
+            )
+        )
+        # v5.1 强制内凹接缝 3：后备箱/后侧围底板-后围板 L 型内凹角缝（对齐图2/图4 车尾底角绿线！）
+        x_rear_in = -hx + wt + 0.06
+        if x_trunk - x_rear_in >= 0.26 or not has_step_trunk:
+            x_r_start = float(max(x_rear_in + 0.28, x_trunk - 0.04) if has_step_trunk else (x_b_pillar - 0.22))
+            corners.append(
+                InteriorCornerZone(
+                    name=f"biw_{stag}_rear_trunk_floor_L_corner",
+                    p0=[x_r_start, float(side * (y_in - 0.04)), float(z_fl_in)],
+                    p1=[float(x_rear_in), float(side * 0.16), float(z_fl_in)],
+                    l_bend_point=[float(x_rear_in), float(side * (y_in - 0.06)), float(z_fl_in)],
+                    bisector_in=[0.577, float(-side * 0.577), 0.577], wall_normal_a=[1.0, 0.0, 0.0], wall_normal_b=[0.0, 0.0, 1.0],
+                    corner_side=[0.0, float(side), 0.0], is_interior=True, prefer_cross_body=False,
+                )
+            )
     corners.append(
         InteriorCornerZone(
             name="biw_firewall_floor_cross_corner",
@@ -950,6 +990,17 @@ def generate_automotive_shell(
             corner_side=[1.0, 0.0, 0.0], is_interior=True, prefer_cross_body=False,
         )
     )
+    # v5.1 强制内凹接缝 4：地板横向加强梁根部横贯内凹接缝（对齐图3 Camry 横向台阶接缝绿线！）
+    for idx_cb, x_cb in enumerate(floor_cb_xs):
+        corners.append(
+            InteriorCornerZone(
+                name=f"biw_floor_crossmember_root_{idx_cb}",
+                p0=[float(x_cb + 0.065), float(-y_in * 0.85), float(z_fl_in)],
+                p1=[float(x_cb + 0.065), float(y_in * 0.85), float(z_fl_in)],
+                bisector_in=[0.707, 0.0, 0.707], wall_normal_a=[1.0, 0.0, 0.0], wall_normal_b=[0.0, 0.0, 1.0],
+                corner_side=[0.0, 0.0, -1.0], is_interior=True, prefer_cross_body=False,
+            )
+        )
 
     portals = crown.warp_portals(portals)
     corners = crown.warp_corner_zones(corners)
@@ -1170,7 +1221,45 @@ def generate_automotive_shell(
                     )
                 )
 
-    # 将全部 F1/F2/F3/F4 特征控制点精确吸附至经拱度变换后的真实基壳表面，确保收腰曲面与轮拱处严丝合缝！
+    # F7 (v5.1): 驾驶舱/机舱内腔锐角 V 型深接缝凹槽（门槛底角 / 顶盖内边梁 / 防火墙底角，外表面 100% 保持丝滑 C2！）
+    sharp_creases: List[SharpInteriorCreaseSpec] = []
+    for side in (-1.0, 1.0):
+        stag = "r" if side > 0 else "l"
+        # 乘员舱门槛-底板锐角 V 缝
+        p0_sv = crown.warp_points(np.array([[max(x_trunk + 0.14, -hx * 0.76), side * (hy - wt - 0.02), z_fl_in]], dtype=np.float64))[0]
+        p1_sv = crown.warp_points(np.array([[x_firewall - wt - 0.06, side * (hy - wt - 0.02), z_fl_in]], dtype=np.float64))[0]
+        sharp_creases.append(
+            SharpInteriorCreaseSpec(
+                name=f"biw_sharp_sill_floor_v_{stag}",
+                polyline=make_line_polyline(p0_sv, p1_sv, n_pts=24),
+                preferred_normal=np.array([0.0, -side * 0.707, 0.707]),
+                depth_m=0.019, half_width_m=0.030, shoulder_amp_m=0.004, eps=0.018,
+            )
+        )
+        # 顶盖内边梁锐角 V 缝
+        p0_rv = crown.warp_points(np.array([[x_roof_r + 0.08, side * (hy_roof - 0.06), z_rf_in]], dtype=np.float64))[0]
+        p1_rv = crown.warp_points(np.array([[x_roof_f - 0.08, side * (hy_roof - 0.06), z_rf_in]], dtype=np.float64))[0]
+        sharp_creases.append(
+            SharpInteriorCreaseSpec(
+                name=f"biw_sharp_roof_cant_v_{stag}",
+                polyline=make_line_polyline(p0_rv, p1_rv, n_pts=20),
+                preferred_normal=np.array([0.0, -side * 0.707, -0.707]),
+                depth_m=0.017, half_width_m=0.028, shoulder_amp_m=0.004, eps=0.018,
+            )
+        )
+    # 开放式前机舱防火墙-底板横向锐角 V 缝
+    p0_ef = crown.warp_points(np.array([[x_firewall + 0.5 * wt + 0.02, -(hy - 0.26), z_fl_in]], dtype=np.float64))[0]
+    p1_ef = crown.warp_points(np.array([[x_firewall + 0.5 * wt + 0.02, (hy - 0.26), z_fl_in]], dtype=np.float64))[0]
+    sharp_creases.append(
+        SharpInteriorCreaseSpec(
+            name="biw_sharp_engbay_firewall_v",
+            polyline=make_line_polyline(p0_ef, p1_ef, n_pts=18),
+            preferred_normal=np.array([0.707, 0.0, 0.707]),
+            depth_m=0.018, half_width_m=0.030, shoulder_amp_m=0.004, eps=0.018,
+        )
+    )
+
+    # 将全部 F1/F2/F3/F4/F7 特征控制点精确吸附至经拱度变换后的真实基壳表面，确保收腰曲面与轮拱处严丝合缝！
     V_base = np.asarray(base_mesh.vertices, dtype=np.float64)
     v_tree_base = cKDTree(V_base)
 
@@ -1187,6 +1276,8 @@ def generate_automotive_shell(
         hb.polyline = _snap_poly_to_base(hb.polyline)
     for ch in stamped_channels:
         ch.polyline = _snap_poly_to_base(ch.polyline)
+    for sc in sharp_creases:
+        sc.polyline = _snap_poly_to_base(sc.polyline)
     for bd in boss_dimples:
         _, idx_b = v_tree_base.query(bd.center)
         bd.center = V_base[int(idx_b)].copy()
@@ -1195,11 +1286,19 @@ def generate_automotive_shell(
         hemming_beads=hemming_beads,
         stamped_channels=stamped_channels,
         boss_dimples=boss_dimples,
+        sharp_interior_creases=sharp_creases,
         undulation=UndulationSpec(
             seed=int(rng.integers(0, 2**31 - 1)),
             amp_m=float(rng.uniform(0.0060, 0.0090)),
             wavelengths_m=(0.42, 0.26, 0.17),
             portal_clear_margin_m=0.055,
+        ),
+        interior_corrugation=HighFreqInteriorCorrugationSpec(
+            seed=int(rng.integers(0, 2**31 - 1)),
+            cavity_center=np.array([0.5 * (x_trunk + x_firewall), 0.0, 0.5 * (z_floor + z_roof)], dtype=np.float64),
+            amp_m=float(rng.uniform(0.009, 0.0125)),
+            wavelengths_m=(0.128, 0.088, 0.064),
+            portal_clear_margin_m=0.058,
         ),
         wall_thickness_m=wt,
     )

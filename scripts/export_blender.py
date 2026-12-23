@@ -150,6 +150,15 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         hem_tgt = np.array([wp_cen_v[0] + 0.15, wp_min_v[1] + 0.10, wp_cen_v[2] + 0.05], dtype=np.float64)
         hem_cam = hem_tgt + np.array([0.85, -1.25, 0.40], dtype=np.float64)
 
+    # 奇异体专用第 3 视角：直视主洞口内部的高频锐折肋与内腔 V 型折槽
+    extra_cav_cams: Dict[str, Any] = {}
+    if scene.metadata.topology_family == "exotic_topology" and scene.portals:
+        p_big = max(scene.portals, key=lambda pp: pp.width * pp.height)
+        pc_b = np.asarray(p_big.center, dtype=np.float64)
+        pn_b = np.asarray(p_big.entry_normal, dtype=np.float64)
+        extra_cav_cams["detail_cav_target"] = pc_b - 0.55 * pn_b
+        extra_cav_cams["detail_cav_cam"] = pc_b + 0.92 * pn_b + np.array([0.08, 0.0, 0.10], dtype=np.float64)
+
     arrays: Dict[str, Any] = {
         "num_robots": np.array(N, dtype=np.int32),
         "num_frames": np.array(F, dtype=np.int32),
@@ -163,6 +172,7 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         "closeup_cam": np.asarray(cu_cam, dtype=np.float64),
         "detail_hem_target": hem_tgt,
         "detail_hem_cam": hem_cam,
+        **extra_cav_cams,
         "robots_meta_json": np.array(json.dumps([asdict(r) for r in scene.robots], ensure_ascii=False)),
         "paths_meta_json": np.array(json.dumps([asdict(p.meta) for p in scene.paths], ensure_ascii=False)),
     }
@@ -283,21 +293,22 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     cr_pct = float(meta.get("crease_seam_ratio", 0.0)) * 100.0
     n_ho = int(meta.get("num_handoff_paths", 0))
 
-    sch_v = str(meta.get("schema_version", "5.0"))
+    sch_v = str(meta.get("schema_version", "5.1"))
     d_rms = float(meta.get("detail_displacement_rms_mm", 0.0))
     n_mfg = int(meta.get("num_mfg_features", 0))
     n_faces = int(meta.get("workpiece_num_faces", 0))
-    sh_pct = float(meta.get("sharp_edge_ratio", 0.0)) * 100.0
+    ext_sh_pct = float(meta.get("exterior_sharp_edge_ratio", meta.get("sharp_edge_ratio", 0.0))) * 100.0
+    int_sh_pct = float(meta.get("interior_sharp_edge_ratio", 0.0)) * 100.0
+    n_mand = int(meta.get("num_mandatory_concave_paths", 0))
 
     line1 = (
         f"MP3D-Synth v{sch_v} | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
         f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | Faces:{n_faces//1000}k | "
-        f"Robots:{meta['num_robots']}(CAD:{n_real}) | Len:{tot_len:.1f}m | L4:{n_l4}(Int:{l4_int_pct:.0f}%)"
+        f"Robots:{meta['num_robots']}(CAD:{n_real}) | Len:{tot_len:.1f}m | MandConcave:{n_mand}"
     )
     line2 = (
-        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% L3Int:{l3_int_pct:.0f}% Crease:{cr_pct:.0f}% NonStr:{ns_pct:.0f}% Handoff:{n_ho}) | "
-        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d | "
-        f"v5 MicroDetail: RMS={d_rms:.1f}mm Feats={n_mfg} Sharp={sh_pct:.1f}%"
+        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% L4:{n_l4}[Int:{l4_int_pct:.0f}%] L3Int:{l3_int_pct:.0f}% Crease:{cr_pct:.0f}% NonStr:{ns_pct:.0f}% HO:{n_ho}) | "
+        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm | RMS:{d_rms:.1f}mm ExtShp:{ext_sh_pct:.1f}% IntShp:{int_sh_pct:.1f}%"
     )
     draw.text((16, 15), line1, fill=(22, 28, 38), font=f_title)
     draw.text((16, 52), line2, fill=(52, 62, 78), font=f_sub)
@@ -339,22 +350,25 @@ def _compose_detail_closeup_sheet(views_dir: Path, out_png: Path, meta: Dict[str
     f_badge = _load_font(15)
 
     ext = meta.get("workpiece_extents_m", [0.0, 0.0, 0.0])
+    sch_v = str(meta.get("schema_version", "5.1"))
     d_rms = float(meta.get("detail_displacement_rms_mm", 0.0))
     n_mfg = int(meta.get("num_mfg_features", 0))
-    sh_pct = float(meta.get("sharp_edge_ratio", 0.0)) * 100.0
+    ext_sh = float(meta.get("exterior_sharp_edge_ratio", meta.get("sharp_edge_ratio", 0.0))) * 100.0
+    int_sh = float(meta.get("interior_sharp_edge_ratio", 0.0)) * 100.0
     curv90 = float(meta.get("mean_curvature_p90", 0.0))
     n_faces = int(meta.get("workpiece_num_faces", 0))
+    n_mand = int(meta.get("num_mandatory_concave_paths", 0))
 
     draw.text(
         (16, 14),
-        f"MP3D-Synth v5.0 Micro-Detail Audit | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]",
+        f"MP3D-Synth v{sch_v} Micro-Detail & Sharp-Interior Audit | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]",
         fill=(22, 28, 38),
         font=f_title,
     )
     draw.text(
         (16, 48),
-        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | Faces: {n_faces:,} | MfgFeatures(F1-F5): {n_mfg} | "
-        f"DetailRMS: {d_rms:.2f}mm | SharpEdges(>=55d): {sh_pct:.2f}% | CurvP90: {curv90:.2f}/m",
+        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | Faces: {n_faces:,} | Feats(F1-F8): {n_mfg} | MandConcave: {n_mand} | "
+        f"RMS: {d_rms:.2f}mm | ExtSharp: {ext_sh:.2f}% | IntSharp: {int_sh:.2f}% | CurvP90: {curv90:.2f}/m",
         fill=(50, 60, 76),
         font=f_sub,
     )

@@ -161,14 +161,17 @@ def classify_path_morphology(positions: np.ndarray) -> Tuple[str, float, float, 
 
 @dataclass
 class CreaseEntry:
-    """结构折痕图上某个带自由法向与语义分区标签的可用节点视角。"""
+    """结构折痕图上某个带自由法向、内凹二面角属性与语义分区标签的可用节点视角。"""
 
     node_id: int
-    pos: np.ndarray          # (3,) 工件表面折痕位置
-    free_normal: np.ndarray  # (3,) 指向自由空域的二面角角平分法向（离缝偏移方向）
-    zone: str                # 6 大语义表面区之一
-    is_sharp_crease: bool    # True: 二面角/边界/T型/注册角; False: 光滑脊谷线
-    dihedral_deg: float      # 局部折叠二面角（°）
+    pos: np.ndarray                 # (3,) 工件表面折痕位置
+    free_normal: np.ndarray         # (3,) 指向自由空域的二面角角平分法向（离缝偏移方向）
+    zone: str                       # 6 大语义表面区之一
+    is_sharp_crease: bool           # True: 二面角/边界/T型/注册角; False: 光滑脊谷线
+    dihedral_deg: float             # 局部折叠二面角（°）
+    is_concave_dihedral: bool = False  # v5.1 True 表示经切平面双向探针证实的真正内凹直角/锐角接缝！
+    concave_angle_deg: float = 180.0   # v5.1 实测内凹张角（°，越小越尖锐，<=95° 为直角/锐角！）
+    is_portal_rim: bool = False        # v5.1 True 表示位于开放窗框/门框边缘（常规抽样降权！）
 
 
 class CreaseSeamGraph:
@@ -216,6 +219,8 @@ class CreaseSeamGraph:
         self.entries_by_zone: Dict[str, List[int]] = {z: [] for z in SURFACE_ZONES}
         self.backbone_entries_by_zone: Dict[str, List[int]] = {z: [] for z in SURFACE_ZONES}
         self.junction_entries_by_zone: Dict[str, List[int]] = {z: [] for z in SURFACE_ZONES}
+        self.concave_entries: List[int] = []
+        self.concave_entries_by_zone: Dict[str, List[int]] = {z: [] for z in SURFACE_ZONES}
         self.comp_span: np.ndarray = np.zeros((0,), dtype=np.float64)
 
         if mesh is None or len(mesh.faces) < 12 or len(mesh.vertices) < 8:
@@ -588,6 +593,84 @@ class CreaseSeamGraph:
                 return False
             return wp_col.capsule_collides(origin + 0.05 * direction, origin + dist_m * direction, probe_r, 0.0)
 
+        def _probe_concave_dihedral(pt: np.ndarray, nf: np.ndarray, node_dih_deg: float) -> Tuple[bool, float]:
+            """
+            v5.1 通用法向免疫内凹二面角精确探测算子（兼容薄壁翻面冲压白车身 + 水密多腔体 + 奇异体）：
+            在离缝点 p_off = pt + s * nf 处，沿垂直于 nf 的切平面内发射 4 组对向射线 (+u_k, -u_k)：
+            - 平面/凸角/开放窗框沿切平面均落入空域，零对向命中；
+            - 真正内凹直角/锐角（90°、65° 等）处，+u_k 与 -u_k 必然同时命中两侧实体夹壁！
+            - 精确内凹张角 θ = arctan(d_+ / s) + arctan(d_- / s)，完全不依赖网格朝向！
+            """
+            if wp_col is None or not wp_col.has_geometry:
+                if node_dih_deg >= 52.0:
+                    return True, float(max(55.0, 180.0 - min(node_dih_deg, 125.0)))
+                return False, 180.0
+
+            s_off = 0.044
+            p_off_c = pt + s_off * nf
+            ref = np.array([0.0, 0.0, 1.0]) if abs(nf[2]) < 0.85 else np.array([1.0, 0.0, 0.0])
+            t1 = np.cross(ref, nf)
+            t1 /= max(1e-8, float(np.linalg.norm(t1)))
+            t2 = np.cross(nf, t1)
+
+            best_angle = 180.0
+            found = False
+            r_pr = 0.011
+            d_max = 0.112
+            # 4 组相隔 45° 的切平面正反对向探针
+            for c_ang, s_ang in ((1.0, 0.0), (0.0, 1.0), (0.70710678, 0.70710678), (0.70710678, -0.70710678)):
+                u = c_ang * t1 + s_ang * t2
+                if not wp_col.capsule_collides(p_off_c + 0.016 * u, p_off_c + d_max * u, r_pr, 0.0):
+                    continue
+                if not wp_col.capsule_collides(p_off_c - 0.016 * u, p_off_c - d_max * u, r_pr, 0.0):
+                    continue
+                found = True
+                # 两级快速折半距离估角（~1.5us）
+                d_pos = 0.095
+                if wp_col.capsule_collides(p_off_c + 0.016 * u, p_off_c + 0.044 * u, r_pr, 0.0):
+                    d_pos = 0.032
+                elif wp_col.capsule_collides(p_off_c + 0.016 * u, p_off_c + 0.070 * u, r_pr, 0.0):
+                    d_pos = 0.056
+                d_neg = 0.095
+                if wp_col.capsule_collides(p_off_c - 0.016 * u, p_off_c - 0.044 * u, r_pr, 0.0):
+                    d_neg = 0.032
+                elif wp_col.capsule_collides(p_off_c - 0.016 * u, p_off_c - 0.070 * u, r_pr, 0.0):
+                    d_neg = 0.056
+                theta_deg = float(np.rad2deg(np.arctan(d_pos / s_off) + np.arctan(d_neg / s_off)))
+                if theta_deg < best_angle:
+                    best_angle = theta_deg
+                    if best_angle <= 88.0:
+                        break
+            return found, best_angle
+
+        # 预缓存孔洞几何参数用于极速判别开放窗框/门框边缘（is_portal_rim）
+        p_rim_data = []
+        for p in self.portals:
+            pc_p = np.asarray(p.center, dtype=np.float64)
+            pu_p = np.asarray(p.tangent_u, dtype=np.float64)
+            pv_p = np.asarray(p.tangent_v, dtype=np.float64)
+            pn_p = np.asarray(p.entry_normal, dtype=np.float64)
+            pu_p /= max(1e-8, float(np.linalg.norm(pu_p)))
+            pv_p /= max(1e-8, float(np.linalg.norm(pv_p)))
+            pn_p /= max(1e-8, float(np.linalg.norm(pn_p)))
+            p_rim_data.append((pc_p, pu_p, pv_p, pn_p, 0.5 * float(p.width), 0.5 * float(p.height), p.shape == "circle", max(0.055, 0.5 * float(p.wall_thickness))))
+
+        def _is_on_open_portal_rim(pt: np.ndarray) -> bool:
+            for pc_p, pu_p, pv_p, pn_p, hw_p, hh_p, is_circ, wt_h in p_rim_data:
+                rel_p = pt - pc_p
+                ln_p = abs(float(np.dot(rel_p, pn_p)))
+                if ln_p > wt_h + 0.045:
+                    continue
+                lu_p = abs(float(np.dot(rel_p, pu_p)))
+                lv_p = abs(float(np.dot(rel_p, pv_p)))
+                if is_circ:
+                    d_2d = float(np.hypot(lu_p, lv_p)) - max(hw_p, hh_p)
+                else:
+                    d_2d = max(lu_p - hw_p, lv_p - hh_p)
+                if -0.055 <= d_2d <= 0.068:
+                    return True
+            return False
+
         if n_nodes > 3400:
             degs = np.array([len(a) for a in self.adj])
             prio = np.nonzero((degs >= 2) & self.node_is_sharp)[0]
@@ -642,6 +725,13 @@ class CreaseSeamGraph:
                 if zone is None or zone in used_zones:
                     continue
                 used_zones.add(zone)
+                # 仅对内腔区执行法向免疫双射线内凹探测（外部区域不做强制内凹，提速 2x+！）
+                if zone in INTERIOR_ZONES:
+                    is_conc, conc_ang = _probe_concave_dihedral(pt, nf, float(self.node_dihedral[nid]))
+                else:
+                    is_conc, conc_ang = False, 180.0
+                # 真正内凹夹壁接缝（对向探针双命中）绝非开放薄窗边！仅将非内凹的窗/门框边标记为 portal_rim 降权！
+                is_rim = (not is_conc) and _is_on_open_portal_rim(pt)
                 eid = len(self.entries)
                 self.entries.append(
                     CreaseEntry(
@@ -651,10 +741,16 @@ class CreaseSeamGraph:
                         zone=zone,
                         is_sharp_crease=bool(self.node_is_sharp[nid]),
                         dihedral_deg=float(self.node_dihedral[nid]),
+                        is_concave_dihedral=bool(is_conc),
+                        concave_angle_deg=float(conc_ang),
+                        is_portal_rim=bool(is_rim),
                     )
                 )
                 self.node_entries.setdefault(nid, []).append(eid)
                 self.entries_by_zone[zone].append(eid)
+                if is_conc:
+                    self.concave_entries.append(eid)
+                    self.concave_entries_by_zone[zone].append(eid)
 
     @staticmethod
     def _assign_zone(
@@ -1254,6 +1350,10 @@ class CreaseSeamGraph:
             cand_eid = pool[int(rng.integers(0, len(pool)))]
             ent = self.entries[cand_eid]
             sc = 0.35 * float(ent.is_sharp_crease) + 0.12 * min(3.0, float(self.comp_span[ent.node_id]))
+            if ent.is_concave_dihedral:
+                sc += 0.72 + (0.35 if ent.concave_angle_deg <= 98.0 else 0.0)
+            elif ent.is_portal_rim:
+                sc -= 1.35
             if want_shape in ("L_bend", "U_or_Z_bend", "multi_bend_3D") and self.node_is_junction[ent.node_id]:
                 sc += 0.55
             if existing_sample_pts is not None and len(existing_sample_pts) > 0:
@@ -1283,3 +1383,389 @@ class CreaseSeamGraph:
             reachable_hint_tree=reachable_hint_tree,
             max_hint_dist_m=max_hint_dist_m,
         )
+
+    def _trace_concave_corridor_chain(
+        self,
+        start_ent: CreaseEntry,
+        axis_u: Optional[np.ndarray],
+        lat_axis: Optional[np.ndarray],
+        lat_tol_m: float,
+        target_len_m: float,
+        rng: np.random.Generator,
+        allow_vertical_climb: bool = False,
+        allow_perimeter_turn: bool = False,
+        concave_nid_set: Optional[set] = None,
+        min_arc_m: float = 0.14,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float]]:
+        """
+        v5.1 跨横梁翻越 / 内凹走廊锁定折痕链追踪器（Corridor-Guided Step-Climbing Concave Tracer）：
+        - `allow_vertical_climb=True` 时，沿主轴 axis_u（如车长 X）推进过程中允许纯竖直 Z 爬升与回落，
+          完美连续翻越地板横向加强梁/座椅台阶，复刻真实白车身底板-门槛波浪形贴缝！
+        - `allow_perimeter_turn=True` 时，遇防火墙/后围墙自动沿内凹直角转 90° 连续走完 U/L 型包角！
+        """
+        if concave_nid_set is None:
+            concave_nid_set = {self.entries[e].node_id for e in self.concave_entries}
+
+        p_seed = start_ent.pos.copy()
+        zone_lock_int = start_ent.zone in INTERIOR_ZONES
+        max_step_d = max(0.145, self.eff_voxel_m * 2.55)
+        bridge_r = max(0.125, self.eff_voxel_m * 2.35)
+        # 双向严格共享已访问节点与空间点集，彻底杜绝双向重复踩点拼出“原路折返”回文路径！
+        shared_vis_nids = {start_ent.node_id}
+        shared_vis_pts: List[np.ndarray] = [p_seed]
+
+        def _grow_dir(dir_sign: float, custom_init_dir: Optional[np.ndarray] = None) -> Tuple[List[np.ndarray], List[np.ndarray], List[float], float]:
+            pts_d: List[np.ndarray] = []
+            nrms_d: List[np.ndarray] = []
+            angs_d: List[float] = []
+            cur_nid = start_ent.node_id
+            p_cur = start_ent.pos.copy()
+            n_cur = start_ent.free_normal.copy()
+            if custom_init_dir is not None:
+                ema: Optional[np.ndarray] = custom_init_dir.copy()
+            elif axis_u is not None:
+                ema = (axis_u * dir_sign).copy()
+            else:
+                ema = None
+            acc = 0.0
+            max_st = max(8, int(np.ceil(target_len_m / 0.032)) + 16)
+
+            for _ in range(max_st):
+                if acc >= target_len_m:
+                    break
+                adj_c = [nb for nb in self.adj[cur_nid] if nb not in shared_vis_nids]
+                adj_s = set(adj_c)
+                cands = list(adj_c)
+                if self.node_tree is not None and (len(cands) < 4 or allow_vertical_climb or allow_perimeter_turn):
+                    ex = self.node_tree.query_ball_point(p_cur, bridge_r)
+                    ex_f = [nb for nb in ex if nb != cur_nid and nb not in shared_vis_nids and nb not in adj_s]
+                    if len(ex_f) > 18:
+                        ex_d = np.linalg.norm(self.node_pos[ex_f] - p_cur[None, :], axis=1)
+                        ex_f = [ex_f[int(i)] for i in np.argsort(ex_d)[:18]]
+                    cands.extend(ex_f)
+                if not cands:
+                    break
+
+                best_nb = -1
+                best_n = None
+                best_sc = -1e9
+                best_dir = None
+                best_st = 0.0
+                best_ang = 180.0
+
+                for nb in cands:
+                    p_nb = self.node_pos[nb]
+                    vec = p_nb - p_cur
+                    d_st = float(np.linalg.norm(vec))
+                    if d_st < 0.022 or d_st > max_step_d:
+                        continue
+                    # 严格防止路径贴近或折返到任何已访问点（忽略当前点及前 1 步邻居）
+                    if len(shared_vis_pts) >= 2:
+                        chk_pts = [q for q in shared_vis_pts if float(np.linalg.norm(q - p_cur)) > 0.045]
+                        if chk_pts:
+                            pa = np.asarray(chk_pts, dtype=np.float64)
+                            if float(np.min(np.linalg.norm(pa - p_nb[None, :], axis=1))) < 0.062:
+                                continue
+
+                    # 走廊侧向偏移约束（仅当不拐 U/L 角时锁定单侧走廊）
+                    if lat_axis is not None and not allow_perimeter_turn:
+                        lat_dev = abs(float(np.dot(p_nb - p_seed, lat_axis)))
+                        if lat_dev > lat_tol_m:
+                            continue
+
+                    d_u = vec / d_st
+                    # 评估内凹度分值（强偏爱真正内凹直角/锐角节点，严斥开放窗框！）
+                    nb_eids = self.node_entries.get(nb, ())
+                    is_nb_conc = nb in concave_nid_set
+                    nb_rim = any(self.entries[e].is_portal_rim for e in nb_eids) and (not is_nb_conc)
+                    nb_ang = min((self.entries[e].concave_angle_deg for e in nb_eids if self.entries[e].is_concave_dihedral), default=140.0)
+
+                    sc = (2.60 if is_nb_conc else (0.35 if self.node_is_sharp[nb] else -0.40))
+                    if is_nb_conc and nb_ang <= 98.0:
+                        sc += 0.85
+                    if nb_rim:
+                        sc -= 2.20
+
+                    if allow_vertical_climb and axis_u is not None:
+                        # 跨横梁模式：主轴前进 >= -0.022m 即允许纯 Z 上下爬越台阶，严禁倒车！
+                        fwd_dir = axis_u * dir_sign
+                        prog_main = float(np.dot(vec, fwd_dir))
+                        if prog_main < -0.024:
+                            continue
+                        # 限制高度不跑上车顶（仅在地板横梁 +-0.24m 起伏范围内爬越）
+                        if abs(float(p_nb[2] - p_seed[2])) > 0.24:
+                            continue
+                        prog_cos = float(np.dot(d_u, fwd_dir))
+                        z_climb = abs(float(d_u[2]))
+                        # 既奖励沿主轴前推，又允许遇横梁时竖直翻越！
+                        sc += 3.8 * max(0.0, prog_cos) + 1.35 * z_climb * (1.0 if prog_main >= -0.008 else 0.0)
+                    elif ema is not None:
+                        cos_t = float(np.dot(d_u, ema))
+                        if allow_perimeter_turn:
+                            if cos_t < -0.15:
+                                continue
+                            # 允许顺直前进或在拐角处平稳转 90° 走 U/L 型包边！
+                            sc += (3.0 * cos_t) if cos_t >= 0.45 else (1.85 if is_nb_conc else -0.8)
+                        else:
+                            if cos_t < 0.50:
+                                continue
+                            sc += 3.6 * cos_t
+                    else:
+                        sc += 0.25 * float(rng.random())
+
+                    if nb in adj_s:
+                        sc += 0.35
+                    if sc <= best_sc:
+                        continue
+
+                    n_nb = self._pick_normal_for_neighbor(nb, n_cur, p_cur, zone_lock_interior=zone_lock_int)
+                    if n_nb is None:
+                        continue
+                    best_sc = sc
+                    best_nb = nb
+                    best_n = n_nb
+                    best_dir = d_u
+                    best_st = d_st
+                    best_ang = nb_ang
+
+                if best_nb < 0 or best_n is None or best_dir is None:
+                    break
+
+                if ema is None:
+                    ema = best_dir.copy()
+                elif allow_perimeter_turn and float(np.dot(best_dir, ema)) <= 0.58:
+                    ema = best_dir.copy()
+                elif not allow_vertical_climb:
+                    ema = 0.72 * ema + 0.28 * best_dir
+                    ema /= max(1e-8, float(np.linalg.norm(ema)))
+
+                p_nb = self.node_pos[best_nb]
+                pts_d.append(p_nb)
+                nrms_d.append(best_n)
+                angs_d.append(best_ang)
+                shared_vis_pts.append(p_nb)
+                shared_vis_nids.add(best_nb)
+                acc += best_st
+                cur_nid = best_nb
+                p_cur = p_nb
+                n_cur = best_n
+
+            return pts_d, nrms_d, angs_d, acc
+
+        f_pts, f_nrms, f_angs, _ = _grow_dir(+1.0)
+        b_init = None
+        if axis_u is None and f_pts:
+            v0 = f_pts[0] - start_ent.pos
+            vn0 = float(np.linalg.norm(v0))
+            if vn0 > 1e-5:
+                b_init = -(v0 / vn0)
+        b_pts, b_nrms, b_angs, _ = _grow_dir(-1.0, custom_init_dir=b_init)
+        full_pts = list(reversed(b_pts)) + [start_ent.pos] + f_pts
+        full_nrms = list(reversed(b_nrms)) + [start_ent.free_normal] + f_nrms
+        full_angs = list(reversed(b_angs)) + [start_ent.concave_angle_deg] + f_angs
+        if len(full_pts) < 4:
+            return None
+
+        w_pts = np.asarray(full_pts, dtype=np.float64)
+        w_nrms = np.asarray(full_nrms, dtype=np.float64)
+        w_nrms /= np.maximum(np.linalg.norm(w_nrms, axis=1, keepdims=True), 1e-8)
+        # 严格防自相交/折返安全阀：任两非相邻点（索引差 >= 4）间距必须 >= 4.5cm，彻底杜绝回文路径！
+        if len(w_pts) >= 6:
+            d_self = np.linalg.norm(w_pts[:, None, :] - w_pts[None, :, :], axis=2)
+            idx_m = np.arange(len(w_pts))
+            far_m = np.abs(idx_m[:, None] - idx_m[None, :]) >= 4
+            if np.any(d_self[far_m] < 0.045):
+                return None
+        tot_arc = float(np.sum(np.linalg.norm(np.diff(w_pts, axis=0), axis=1)))
+        if tot_arc < min_arc_m:
+            return None
+        if tot_arc > 2.35:
+            cum = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(w_pts, axis=0), axis=1))])
+            ci = max(4, min(len(w_pts), int(np.searchsorted(cum, 2.35)) + 1))
+            w_pts = w_pts[:ci]
+            w_nrms = w_nrms[:ci]
+            full_angs = full_angs[:ci]
+
+        # 温和法向平滑（保留台阶/90°拐角清晰几何折线，绝不把横梁爬坡抹平！）
+        if len(w_nrms) >= 4:
+            n_sm = w_nrms.copy()
+            for _ in range(2):
+                n_sm[1:-1] = 0.20 * n_sm[:-2] + 0.60 * n_sm[1:-1] + 0.20 * n_sm[2:]
+                n_sm /= np.maximum(np.linalg.norm(n_sm, axis=1, keepdims=True), 1e-8)
+            w_nrms = n_sm
+
+        eff_ang = float(np.percentile([a for a in full_angs if a < 175.0], 35)) if any(a < 175.0 for a in full_angs) else float(start_ent.concave_angle_deg)
+        return w_pts, w_nrms, -w_nrms, eff_ang
+
+    def extract_mandatory_concave_seams(
+        self,
+        rng: np.random.Generator,
+        max_seams: int = 28,
+        reachable_hint_tree: Optional[cKDTree] = None,
+        max_hint_dist_m: float = 0.85,
+    ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray, str, float, str]]:
+        """
+        v5.1 通用强制高复杂度内凹二面角/直角/锐角接缝提取器（适配全部真实白车身、程序化白车身、工业多腔与奇异体！）：
+
+        自动锁定六大结构接缝特征走廊：
+        1. 左右内顶盖-侧围纵贯边梁内凹接缝（复刻图1 NIO Hercules 左右顶盖边梁绿线）；
+        2. 左右底板-车门门槛跨横梁翻越纵缝（复刻图3 Camry / 图4 跑车跨横梁波浪绿线）；
+        3. 前围防火墙/开放式前机舱减震塔根部 L/Y 型内凹角缝（复刻图2/图4 前舱角绿线）；
+        4. 后备箱/车尾底板-侧围-后围 U/L 型包角内凹缝（复刻图2 DrivAer 尾箱 U 形绿线）；
+        5. 舱内横向地板横梁/隔框/环肋根部内凹接缝（复刻图3 横向台阶绿线 + 工业隔框 + 奇异环肋）；
+        6. 全模型最尖锐的锐角/直角内凹谷底贪心覆盖（专攻不规则奇异体高频折肋锐角内缝！）。
+
+        若传入 `reachable_hint_tree`（已穿洞内腔骨架树 KDTree），优先聚焦机器人实际可达走廊内的内凹锐角缝！
+        返回列表元素：(raw_pts, off_dirs, tool_z, zone_name, concave_angle_deg, seam_tag)
+        """
+        pool_eids = [e for e in self.concave_entries if self.entries[e].zone in INTERIOR_ZONES]
+        if len(pool_eids) < 12:
+            # 极光滑网格回退：选取所有非开放窗框、高二面角的内腔节点
+            pool_eids = [
+                e for e, ent in enumerate(self.entries)
+                if (ent.zone in INTERIOR_ZONES) and (not ent.is_portal_rim) and (ent.dihedral_deg >= 32.0 or ent.is_concave_dihedral)
+            ]
+        if not pool_eids:
+            return []
+
+        if reachable_hint_tree is not None:
+            p_arr = np.array([self.entries[e].pos for e in pool_eids], dtype=np.float64)
+            dh, _ = reachable_hint_tree.query(p_arr)
+            near_eids = [pool_eids[i] for i in np.nonzero(dh <= max_hint_dist_m)[0].tolist()]
+            if len(near_eids) >= 6:
+                pool_eids = near_eids
+
+        conc_nids = {self.entries[e].node_id for e in pool_eids}
+        bmin, bmax = self.body_min, self.body_max
+        cen = self.center
+        hx = max(0.30, 0.5 * self.extents[0])
+        hy = max(0.30, 0.5 * self.extents[1])
+        z_fl = float(bmin[2])
+        body_h = max(0.30, float(bmax[2] - bmin[2]))
+
+        results: List[Tuple[np.ndarray, np.ndarray, np.ndarray, str, float, str]] = []
+        covered_pts: List[np.ndarray] = []
+
+        def _is_covered(pts: np.ndarray, thresh_m: float = 0.16) -> bool:
+            if not covered_pts:
+                return False
+            ex = np.vstack(covered_pts)
+            st = max(1, len(pts) // 10)
+            q = pts[::st]
+            dm = np.min(np.linalg.norm(ex[None, :, :] - q[:, None, :], axis=2), axis=1)
+            return float(np.mean(dm < thresh_m)) > 0.52
+
+        def _register_chain(
+            eid: int,
+            axis_u: Optional[np.ndarray],
+            lat_axis: Optional[np.ndarray],
+            lat_tol: float,
+            tgt_len: float,
+            climb: bool,
+            turn: bool,
+            tag: str,
+            min_len: float = 0.24,
+        ) -> bool:
+            ent = self.entries[eid]
+            tr = self._trace_concave_corridor_chain(
+                start_ent=ent,
+                axis_u=axis_u,
+                lat_axis=lat_axis,
+                lat_tol_m=lat_tol,
+                target_len_m=tgt_len,
+                rng=rng,
+                allow_vertical_climb=climb,
+                allow_perimeter_turn=turn,
+                concave_nid_set=conc_nids,
+            )
+            if tr is None:
+                return False
+            w_pts, w_nrms, w_tz, eff_ang = tr
+            arc = float(np.sum(np.linalg.norm(np.diff(w_pts, axis=0), axis=1)))
+            if arc < min_len or _is_covered(w_pts, thresh_m=0.16):
+                return False
+            results.append((w_pts, w_nrms, w_tz, ent.zone, eff_ang, tag))
+            covered_pts.append(w_pts[:: max(1, len(w_pts) // 12)].copy())
+            return True
+
+        ax_x = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        ax_y = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        def _pick_corridor_seeds(pred_fn, max_k: int = 4) -> List[int]:
+            cands = [e for e in pool_eids if pred_fn(self.entries[e])]
+            cands.sort(key=lambda e: (self.entries[e].concave_angle_deg, -float(self.comp_span[self.entries[e].node_id])))
+            picked: List[int] = []
+            for e in cands:
+                p_e = self.entries[e].pos
+                if all(float(np.linalg.norm(p_e - self.entries[o].pos)) >= 0.32 for o in picked):
+                    picked.append(e)
+                    if len(picked) >= max_k:
+                        break
+            return picked
+
+        # 走廊 1：左右内顶盖-侧围纵贯边梁内凹接缝（如 NIO Hercules 图1 左右绿色顶梁纵缝！）
+        for side, stag in ((-1.0, "left"), (1.0, "right")):
+            seeds_rc = _pick_corridor_seeds(
+                lambda ent, s=side: (
+                    ((ent.pos[2] - z_fl) / body_h >= 0.56)
+                    and ((ent.pos[1] - cen[1]) * s >= hy * 0.22)
+                    and ent.zone in ("interior_ceiling", "interior_side_wall")
+                ),
+                max_k=3,
+            )
+            for e_rc in seeds_rc:
+                _register_chain(e_rc, ax_x, ax_y, 0.28, 1.85, climb=False, turn=False, tag=f"cant_rail_{stag}", min_len=0.35)
+
+        # 走廊 2：左右底板-门槛跨横梁翻越纵缝（如 Camry 图3 / 跑车 图4 左右爬越地板横梁的绿色波浪缝！）
+        for side, stag in ((-1.0, "left"), (1.0, "right")):
+            seeds_fs = _pick_corridor_seeds(
+                lambda ent, s=side: (
+                    ((ent.pos[2] - z_fl) / body_h <= 0.45)
+                    and ((ent.pos[1] - cen[1]) * s >= hy * 0.26)
+                    and ent.zone in ("interior_floor_corner", "interior_side_wall")
+                ),
+                max_k=4,
+            )
+            for e_fs in seeds_fs:
+                _register_chain(e_fs, ax_x, ax_y, 0.26, 2.05, climb=True, turn=False, tag=f"floor_sill_climb_{stag}", min_len=0.35)
+
+        # 走廊 3：前舱/防火墙/开放式机舱 L/Y 型内凹角缝（如 DrivAer 图2 前围 Y 角 / 跑车 图4 机舱底角！）
+        seeds_fr = _pick_corridor_seeds(
+            lambda ent: ((ent.pos[0] - cen[0]) >= hx * 0.20) and ent.zone in ("interior_front_rear", "interior_floor_corner", "interior_side_wall"),
+            max_k=4,
+        )
+        for e_fr in seeds_fr:
+            _register_chain(e_fr, ax_y, ax_x, 0.34, 1.35, climb=False, turn=True, tag="front_firewall_corner", min_len=0.26)
+
+        # 走廊 4：车尾/后备箱底板-侧围-后围 U/L 型包角内凹接缝（如 DrivAer 图2 后备箱 U 形绿线！）
+        seeds_rr = _pick_corridor_seeds(
+            lambda ent: ((ent.pos[0] - cen[0]) <= -hx * 0.24) and ent.zone in ("interior_floor_corner", "interior_front_rear", "interior_side_wall"),
+            max_k=4,
+        )
+        for e_rr in seeds_rr:
+            _register_chain(e_rr, ax_y, ax_x, 0.42, 1.65, climb=False, turn=True, tag="rear_trunk_u_corner", min_len=0.28)
+
+        # 走廊 5：中舱横向地板横梁/座椅台阶/工业隔框/奇异体环向肋根部内凹接缝（图3 横向绿线！）
+        seeds_tr = _pick_corridor_seeds(
+            lambda ent: (abs(ent.pos[0] - cen[0]) <= hx * 0.55) and ((ent.pos[2] - z_fl) / body_h <= 0.52),
+            max_k=4,
+        )
+        for e_tr in seeds_tr:
+            _register_chain(e_tr, ax_y, ax_x, 0.26, 1.35, climb=False, turn=True, tag="transverse_step_rib", min_len=0.26)
+
+        # 走廊 6：全模型最尖锐的锐角/直角内凹谷底贪心扫描（专攻奇异体高频折肋锐角内腔与未覆盖死角！）
+        sharp_sorted = sorted(
+            pool_eids,
+            key=lambda e: (self.entries[e].concave_angle_deg, -float(self.comp_span[self.entries[e].node_id])),
+        )
+        for e_sh in sharp_sorted:
+            if len(results) >= max_seams:
+                break
+            ent_s = self.entries[e_sh]
+            if covered_pts:
+                ex_all = np.vstack(covered_pts)
+                if float(np.min(np.linalg.norm(ex_all - ent_s.pos[None, :], axis=1))) < 0.24:
+                    continue
+            _register_chain(e_sh, None, None, 0.50, 1.15, climb=False, turn=True, tag="acute_concave_valley", min_len=0.22)
+
+        return results[:max_seams]

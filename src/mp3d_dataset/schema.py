@@ -155,6 +155,8 @@ class TargetPathMeta:
     length_tier: str = "L2_medium"  # "L4_backbone" | "L3_long" | "L2_medium" | "L1_short"
     shape_class: str = "straight"   # "straight" | "smooth_arc" | "L_bend" | "U_or_Z_bend" | "multi_bend_3D"
     is_crease_seam: bool = False    # True 表示源自通用结构折痕/二面角/法兰接缝图
+    is_mandatory_concave_seam: bool = False  # v5.1 True 表示 Phase-0 强制优先生成的直角/锐角内凹接缝
+    concave_angle_deg: float = 180.0         # v5.1 实测内凹二面角（°，<=95° 为锐角/直角深凹缝）
     bidirectional: bool = True
     splittable: bool = True
 
@@ -288,12 +290,16 @@ class SceneMetadata:
     crease_seam_ratio: float = 0.0
     length_tier_counts: Dict[str, int] = field(default_factory=dict)
     shape_class_counts: Dict[str, int] = field(default_factory=dict)
-    # v5 多尺度 C1/C2 制造工艺微细节表面审计字段（向后兼容带默认值）
+    # v5 / v5.1 多尺度工艺微细节与强制内凹接缝审计字段（向后兼容带默认值）
     detail_displacement_rms_mm: float = 0.0
     sharp_edge_ratio: float = 0.0
+    exterior_sharp_edge_ratio: float = 0.0
+    interior_sharp_edge_ratio: float = 0.0
     mean_curvature_p90: float = 0.0
     num_mfg_features: int = 0
-    schema_version: str = "5.0"
+    num_mandatory_concave_paths: int = 0
+    concave_dihedral_seam_ratio: float = 0.0
+    schema_version: str = "5.1"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",
