@@ -82,12 +82,14 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
                     traj_dt_s=float(cfg_dict.get("traj_dt_s", 0.035)),
                     coacd_threshold=float(cfg_dict.get("coacd_threshold", 0.068)),
                     coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 64)),
-                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 56)),
+                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 84)),
                     max_interior_j123_span_rad=float(
                         dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.75))
                     ),
                     real_robot_ratio=float(cfg_dict.get("real_robot_ratio", 0.74)),
                     min_required_paths=int(item.get("min_required_paths", cfg_dict.get("min_required_paths", 100))),
+                    enable_v5_micro_details=bool(item.get("enable_v5_micro_details", cfg_dict.get("enable_v5_micro_details", True))),
+                    detail_strength=float(item.get("detail_strength", cfg_dict.get("detail_strength", 1.0))),
                     max_retries=int(cfg_dict.get("max_retries_per_scene", 8)),
                 )
             )
@@ -134,12 +136,14 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
                     traj_dt_s=float(cfg_dict.get("traj_dt_s", 0.02)),
                     coacd_threshold=float(cfg_dict.get("coacd_threshold", 0.055)),
                     coacd_max_hulls=int(cfg_dict.get("coacd_max_hulls", 80)),
-                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 62)),
+                    sdf_grid_resolution=int(cfg_dict.get("sdf_grid_resolution", 84)),
                     max_interior_j123_span_rad=float(
                         dc.get("max_interior_j123_span_rad", cfg_dict.get("max_interior_j123_span_rad", 0.75))
                     ),
                     real_robot_ratio=float(cfg_dict.get("real_robot_ratio", 0.74)),
                     min_required_paths=int(cfg_dict.get("min_required_paths", 100)),
+                    enable_v5_micro_details=bool(cfg_dict.get("enable_v5_micro_details", True)),
+                    detail_strength=float(cfg_dict.get("detail_strength", 1.0)),
                     max_retries=int(cfg_dict.get("max_retries_per_scene", 8)),
                 )
             )

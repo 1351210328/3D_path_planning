@@ -133,16 +133,36 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
 
     hero_sub_idx, closeup_sub_idx, cu_target, cu_cam = _select_hero_frame_and_closeup(scene, kins, frame_indices)
 
+    is_v5_smooth = (
+        str(getattr(scene.metadata, "workpiece_source", "procedural")) == "procedural"
+        and str(getattr(scene.metadata, "schema_version", "4.2")) >= "5.0"
+    )
+    # 挑选最佳左侧（-Y）门窗/圆孔中心用于 v5 包边卷唇+收尾内凹微距特写机位
+    wp_min_v = scene.visual_mesh.bounds[0]
+    wp_max_v = scene.visual_mesh.bounds[1]
+    wp_cen_v = 0.5 * (wp_min_v + wp_max_v)
+    left_side_p = [p for p in scene.portals if float(p.entry_normal[1]) < -0.5]
+    if left_side_p:
+        p_h = left_side_p[0]
+        hem_tgt = np.asarray(p_h.center, dtype=np.float64) + 0.42 * p_h.width * np.asarray(p_h.tangent_u, dtype=np.float64)
+        hem_cam = hem_tgt + np.array([0.82, -1.22, 0.36], dtype=np.float64)
+    else:
+        hem_tgt = np.array([wp_cen_v[0] + 0.15, wp_min_v[1] + 0.10, wp_cen_v[2] + 0.05], dtype=np.float64)
+        hem_cam = hem_tgt + np.array([0.85, -1.25, 0.40], dtype=np.float64)
+
     arrays: Dict[str, Any] = {
         "num_robots": np.array(N, dtype=np.int32),
         "num_frames": np.array(F, dtype=np.int32),
         "hero_frame": np.array(hero_sub_idx, dtype=np.int32),
         "closeup_frame": np.array(closeup_sub_idx, dtype=np.int32),
         "topology_family": np.array(scene.metadata.topology_family),
+        "is_v5_smooth_sculpted": np.array(1 if is_v5_smooth else 0, dtype=np.int32),
         "wp_verts": np.asarray(scene.visual_mesh.vertices, dtype=np.float32),
         "wp_faces": np.asarray(scene.visual_mesh.faces, dtype=np.int32),
         "closeup_target": np.asarray(cu_target, dtype=np.float64),
         "closeup_cam": np.asarray(cu_cam, dtype=np.float64),
+        "detail_hem_target": hem_tgt,
+        "detail_hem_cam": hem_cam,
         "robots_meta_json": np.array(json.dumps([asdict(r) for r in scene.robots], ensure_ascii=False)),
         "paths_meta_json": np.array(json.dumps([asdict(p.meta) for p in scene.paths], ensure_ascii=False)),
     }
@@ -263,17 +283,21 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     cr_pct = float(meta.get("crease_seam_ratio", 0.0)) * 100.0
     n_ho = int(meta.get("num_handoff_paths", 0))
 
+    sch_v = str(meta.get("schema_version", "5.0"))
+    d_rms = float(meta.get("detail_displacement_rms_mm", 0.0))
+    n_mfg = int(meta.get("num_mfg_features", 0))
+    n_faces = int(meta.get("workpiece_num_faces", 0))
+    sh_pct = float(meta.get("sharp_edge_ratio", 0.0)) * 100.0
+
     line1 = (
-        f"MP3D-Synth v4.2 | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
-        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | "
-        f"Robots: {meta['num_robots']} (RealCAD:{n_real}) | "
-        f"TotalLen: {tot_len:.1f}m | L4: {n_l4}(Int:{n_l4_int}/{n_l4},{l4_int_pct:.0f}%)"
+        f"MP3D-Synth v{sch_v} | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]  "
+        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | Faces:{n_faces//1000}k | "
+        f"Robots:{meta['num_robots']}(CAD:{n_real}) | Len:{tot_len:.1f}m | L4:{n_l4}(Int:{l4_int_pct:.0f}%)"
     )
     line2 = (
-        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% L3Int:{l3_int_pct:.0f}% Crease:{cr_pct:.0f}% NonStr:{ns_pct:.0f}% Handoff:{n_ho} | "
-        f"Ceil:{zc.get('interior_ceiling',0)} Side:{zc.get('interior_side_wall',0)} FR:{zc.get('interior_front_rear',0)} "
-        f"Flr:{zc.get('interior_floor_corner',0)} ExtC:{zc.get('exterior_ceiling_crease',0)} Smp:{zc.get('simple_accessible_seam',0)}) | "
-        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d | Bold=L4(>=1m)"
+        f"Paths:{meta['num_paths']} (Int:{int_pct:.0f}% L3Int:{l3_int_pct:.0f}% Crease:{cr_pct:.0f}% NonStr:{ns_pct:.0f}% Handoff:{n_ho}) | "
+        f"Surf:{surf_mm:.1f}mm Clr:{min_cl_mm:.1f}mm J123:{j123_deg:.0f}d | "
+        f"v5 MicroDetail: RMS={d_rms:.1f}mm Feats={n_mfg} Sharp={sh_pct:.1f}%"
     )
     draw.text((16, 15), line1, fill=(22, 28, 38), font=f_title)
     draw.text((16, 52), line2, fill=(52, 62, 78), font=f_sub)
@@ -294,6 +318,61 @@ def _compose_4view_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -
     canvas.save(out_png, optimize=True)
 
 
+def _compose_detail_closeup_sheet(views_dir: Path, out_png: Path, meta: Dict[str, Any]) -> None:
+    """将 4 张纯工件无遮挡金属掠射光微细节特写渲染图拼接为 2×2 工艺审计大图。"""
+    files = [
+        ("1. Bare Workpiece 3/4 Silhouette (No Occlusion)", views_dir / "detail1_bare_overview.png"),
+        ("2. Hemming Bead & End-Recess Macro Close-Up", views_dir / "detail2_hemming_macro.png"),
+        ("3. Interior Floorpan Seat-Rail / Channel Close-Up", views_dir / "detail3_floor_channel.png"),
+        ("4. Raking-Light Swage, Boss & Micro-Undulation", views_dir / "detail4_flank_raking.png"),
+    ]
+    if not all(p.exists() for _, p in files):
+        return
+    imgs = [Image.open(p).convert("RGB") for _, p in files]
+    w, h = imgs[0].size
+    header_h = 84
+    gap = 10
+    canvas = Image.new("RGB", (w * 2 + gap * 3, h * 2 + header_h + gap * 3), (242, 245, 249))
+    draw = ImageDraw.Draw(canvas)
+    f_title = _load_font(17)
+    f_sub = _load_font(13)
+    f_badge = _load_font(15)
+
+    ext = meta.get("workpiece_extents_m", [0.0, 0.0, 0.0])
+    d_rms = float(meta.get("detail_displacement_rms_mm", 0.0))
+    n_mfg = int(meta.get("num_mfg_features", 0))
+    sh_pct = float(meta.get("sharp_edge_ratio", 0.0)) * 100.0
+    curv90 = float(meta.get("mean_curvature_p90", 0.0))
+    n_faces = int(meta.get("workpiece_num_faces", 0))
+
+    draw.text(
+        (16, 14),
+        f"MP3D-Synth v5.0 Micro-Detail Audit | {meta['scene_id']} [{meta['topology_family']} / {meta['topology_subtype']}]",
+        fill=(22, 28, 38),
+        font=f_title,
+    )
+    draw.text(
+        (16, 48),
+        f"Size: {ext[0]:.2f}x{ext[1]:.2f}x{ext[2]:.2f}m | Faces: {n_faces:,} | MfgFeatures(F1-F5): {n_mfg} | "
+        f"DetailRMS: {d_rms:.2f}mm | SharpEdges(>=55d): {sh_pct:.2f}% | CurvP90: {curv90:.2f}/m",
+        fill=(50, 60, 76),
+        font=f_sub,
+    )
+    positions = [
+        (gap, header_h + gap),
+        (w + gap * 2, header_h + gap),
+        (gap, header_h + h + gap * 2),
+        (w + gap * 2, header_h + h + gap * 2),
+    ]
+    for (label, _), im, (px, py) in zip(files, imgs, positions):
+        canvas.paste(im, (px, py))
+        draw.rectangle([px + 10, py + 10, px + 465, py + 40], fill=(20, 26, 36))
+        draw.text((px + 18, py + 15), label, fill=(242, 246, 252), font=f_badge)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png, optimize=True)
+
+
 def render_single_scene(
     scene_dir: Path,
     out_dir: Path,
@@ -302,6 +381,7 @@ def render_single_scene(
     res_x: int = 960,
     res_y: int = 640,
     max_frames: int = 96,
+    detail_closeup: bool = False,
 ) -> Tuple[Path, Path]:
     """导出单个场景的 .blend 文件与 2×2 Cycles GPU 渲染合图。"""
     proj_root = Path(__file__).resolve().parents[1]
@@ -325,6 +405,7 @@ def render_single_scene(
     env["XDG_CACHE_HOME"] = str(proj_root / ".cache" / "xdg_cache")
     env["XDG_CONFIG_HOME"] = str(proj_root / ".cache" / "xdg_config")
 
+    want_detail = bool(detail_closeup) and (str(meta.get("workpiece_source", "procedural")) == "procedural")
     cmd = [
         str(blender_bin),
         "--background",
@@ -347,6 +428,8 @@ def render_single_scene(
         "--res_y",
         str(res_y),
     ]
+    if want_detail:
+        cmd.append("--detail_closeup")
     res = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if res.returncode != 0:
         print(res.stdout[-2000:])
@@ -354,8 +437,11 @@ def render_single_scene(
         raise RuntimeError(f"Blender 渲染失败 ({scene_dir.name}), exit={res.returncode}")
 
     _compose_4view_sheet(views_dir, png_out, meta)
+    if want_detail:
+        detail_png = out_dir / f"{tag}_detail_closeup.png"
+        _compose_detail_closeup_sheet(views_dir, detail_png, meta)
     shutil.rmtree(cache_tmp, ignore_errors=True)
-    print(f"[ExportBlender] 完成: {blend_out.name} & {png_out.name}", flush=True)
+    print(f"[ExportBlender] 完成: {blend_out.name} & {png_out.name}" + (" (+detail_closeup)" if want_detail else ""), flush=True)
     return blend_out, png_out
 
 
@@ -371,6 +457,7 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=48, help="Cycles 采样数")
     parser.add_argument("--res_x", type=int, default=960, help="单视角宽度")
     parser.add_argument("--res_y", type=int, default=640, help="单视角高度")
+    parser.add_argument("--detail_closeup", action="store_true", help="为全部程序化工件额外输出 2x2 无遮挡金属掠射光微细节特写大图")
     args = parser.parse_args()
 
     ds_dir = Path(args.dataset_dir)
@@ -417,6 +504,7 @@ def main() -> None:
                 samples=args.samples,
                 res_x=args.res_x,
                 res_y=args.res_y,
+                detail_closeup=args.detail_closeup,
             )
     else:
         from concurrent.futures import ThreadPoolExecutor
@@ -430,6 +518,7 @@ def main() -> None:
                 samples=args.samples,
                 res_x=args.res_x,
                 res_y=args.res_y,
+                detail_closeup=args.detail_closeup,
             )
 
         with ThreadPoolExecutor(max_workers=int(args.workers)) as ex:

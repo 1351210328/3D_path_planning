@@ -1972,7 +1972,11 @@ def solve_free_space_witness(
                     tz_l = tz_l[idx_tz].copy()
                 if float(np.min(np.linalg.norm(sp_l[:, None, :] - base_pos_arr[None, :, :], axis=2))) < 0.40:
                     continue
-                pts_l, q_l, arc_l = resample_and_orient_seam(sp_l, tz_l, step_m=path_step_m)
+                try:
+                    pts_l, q_l, arc_l = resample_and_orient_seam(sp_l, tz_l, step_m=path_step_m)
+                except ValueError:
+                    bf_fails += 1
+                    continue
                 if len(pts_l) < 6 or float(arc_l[-1]) < min_len_bf:
                     bf_fails += 1
                     continue
@@ -2073,7 +2077,11 @@ def solve_free_space_witness(
             if float(np.min(np.linalg.norm(snapped_pts[:, None, :] - base_pos_arr[None, :, :], axis=2))) < 0.40:
                 tier_consec_fails[need_tier] += 1
                 continue
-            pts, quats, arc = resample_and_orient_seam(snapped_pts, tool_z, step_m=path_step_m)
+            try:
+                pts, quats, arc = resample_and_orient_seam(snapped_pts, tool_z, step_m=path_step_m)
+            except ValueError:
+                tier_consec_fails[need_tier] += 1
+                continue
             lo_t, _ = LENGTH_TIER_BOUNDS[need_tier]
             if len(pts) < 4 or float(arc[-1]) < lo_t * 0.92:
                 tier_consec_fails[need_tier] += 1
@@ -2219,7 +2227,10 @@ def solve_free_space_witness(
                         tz_r = tz_r[idx_tz].copy()
                     if float(np.min(np.linalg.norm(sp_pts[:, None, :] - base_pos_h[None, :, :], axis=2))) < 0.40:
                         continue
-                    pts_h, q_h, arc_h = resample_and_orient_seam(sp_pts, tz_r, step_m=path_step_m)
+                    try:
+                        pts_h, q_h, arc_h = resample_and_orient_seam(sp_pts, tz_r, step_m=path_step_m)
+                    except ValueError:
+                        continue
                     if len(pts_h) < 4 or float(arc_h[-1]) < 0.06:
                         continue
 
@@ -2446,7 +2457,10 @@ def solve_free_space_witness(
                 if snapped_res is None:
                     continue
                 snapped_pts, actual_surf_d = snapped_res
-                pts, quats_raw, arc = resample_and_orient_seam(snapped_pts, tool_z_raw, step_m=path_step_m)
+                try:
+                    pts, quats_raw, arc = resample_and_orient_seam(snapped_pts, tool_z_raw, step_m=path_step_m)
+                except ValueError:
+                    continue
                 if len(pts) < 4 or float(arc[-1]) < min_l_h:
                     continue
 

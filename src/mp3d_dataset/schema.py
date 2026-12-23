@@ -288,7 +288,12 @@ class SceneMetadata:
     crease_seam_ratio: float = 0.0
     length_tier_counts: Dict[str, int] = field(default_factory=dict)
     shape_class_counts: Dict[str, int] = field(default_factory=dict)
-    schema_version: str = "4.2"
+    # v5 多尺度 C1/C2 制造工艺微细节表面审计字段（向后兼容带默认值）
+    detail_displacement_rms_mm: float = 0.0
+    sharp_edge_ratio: float = 0.0
+    mean_curvature_p90: float = 0.0
+    num_mfg_features: int = 0
+    schema_version: str = "5.0"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",

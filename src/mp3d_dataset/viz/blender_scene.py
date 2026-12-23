@@ -55,6 +55,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--samples", type=int, default=48)
     parser.add_argument("--res_x", type=int, default=960)
     parser.add_argument("--res_y", type=int, default=640)
+    parser.add_argument("--detail_closeup", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -207,6 +208,7 @@ def _build_workpiece(
     verts: np.ndarray,
     faces: np.ndarray,
     topology_family: str,
+    is_v5_smooth_sculpted: bool = False,
 ) -> Tuple[bpy.types.Object, bpy.types.Material, bpy.types.Material]:
     mesh = bpy.data.meshes.new("Workpiece_Mesh")
     mesh.from_pydata(verts.tolist(), [], faces.tolist())
@@ -216,20 +218,31 @@ def _build_workpiece(
     obj = bpy.data.objects.new("Workpiece_Shell", mesh)
     bpy.context.collection.objects.link(obj)
 
-    if topology_family != "exotic_topology":
+    # 真实薄壁白车身或旧版硬棱网格保留 EdgeSplit；v5 光滑 C2 雕塑壳体启用纯 Smooth 着色以丝滑呈现圆角与微细节！
+    if (not is_v5_smooth_sculpted) and topology_family != "exotic_topology":
         mod = obj.modifiers.new(name="EdgeSplit", type="EDGE_SPLIT")
         mod.split_angle = math.radians(32.0)
 
     if topology_family == "automotive_biw":
-        base_col = (0.66, 0.70, 0.76, 1.0)  # 缎面镀锌汽车白车身亮银灰（深蓝展厅下层次分明，绝不反光发白！）
+        base_col = (0.68, 0.72, 0.78, 1.0)  # 缎面镀锌汽车白车身亮银灰（深蓝展厅下层次分明，凸显微细节高光！）
     elif topology_family == "industrial_csg":
-        base_col = (0.55, 0.61, 0.68, 1.0)
+        base_col = (0.56, 0.62, 0.69, 1.0)
     else:
-        base_col = (0.58, 0.55, 0.70, 1.0)
+        base_col = (0.60, 0.57, 0.72, 1.0)
 
     mat_opaque = _make_pbr_material(
-        "Mat_Workpiece_Solid", base_col, metallic=0.35, roughness=0.40, alpha=1.0
+        "Mat_Workpiece_Solid",
+        base_col,
+        metallic=0.46 if is_v5_smooth_sculpted else 0.35,
+        roughness=0.31 if is_v5_smooth_sculpted else 0.40,
+        alpha=1.0,
     )
+    if is_v5_smooth_sculpted:
+        bsdf = mat_opaque.node_tree.nodes.get("Principled BSDF")
+        if bsdf is not None and "Coat Weight" in bsdf.inputs:
+            bsdf.inputs["Coat Weight"].default_value = 0.25
+            if "Coat Roughness" in bsdf.inputs:
+                bsdf.inputs["Coat Roughness"].default_value = 0.16
     mat_xray = _make_pbr_material(
         "Mat_Workpiece_XRay", (0.24, 0.44, 0.72, 1.0), metallic=0.04, roughness=0.36, alpha=0.14
     )
@@ -628,15 +641,19 @@ def main() -> None:
     verts = payload["wp_verts"]
     faces = payload["wp_faces"]
     topology_family = str(payload["topology_family"].item())
+    is_v5_smooth = bool(int(payload["is_v5_smooth_sculpted"].item())) if "is_v5_smooth_sculpted" in payload else False
     all_pts_min = payload["scene_bbox_min"]
     all_pts_max = payload["scene_bbox_max"]
-    wp_center = 0.5 * (verts.min(axis=0) + verts.max(axis=0))
+    wp_min = verts.min(axis=0)
+    wp_max = verts.max(axis=0)
+    wp_center = 0.5 * (wp_min + wp_max)
+    wp_ext = wp_max - wp_min
     scene_center = 0.5 * (all_pts_min + all_pts_max)
     scene_span = float(np.linalg.norm(all_pts_max - all_pts_min))
-    wp_radius = 0.5 * float(np.linalg.norm(verts.max(axis=0) - verts.min(axis=0)))
+    wp_radius = 0.5 * float(np.linalg.norm(wp_ext))
 
     _setup_studio_world_and_floor(wp_center, wp_radius)
-    wp_obj, mat_opaque, mat_xray = _build_workpiece(verts, faces, topology_family)
+    wp_obj, mat_opaque, mat_xray = _build_workpiece(verts, faces, topology_family, is_v5_smooth_sculpted=is_v5_smooth)
     _build_animated_robots(payload, proj_root)
     _build_target_paths(payload)
 
@@ -694,12 +711,94 @@ def main() -> None:
     scene.render.filepath = str(views_dir / "view4_portal_closeup.png")
     bpy.ops.render.render(write_still=True)
 
+    # 可选 v5 专属无遮挡金属掠射光微细节特写四连图（隐藏机械臂与路径，专门检视 C2 包边/端凹/滑轨槽/曲率过渡！）
+    if args.detail_closeup:
+        hidden_colls = []
+        for coll in bpy.data.collections:
+            if coll.name.startswith("Robot_") or coll.name == "Target_Paths":
+                coll.hide_render = True
+                hidden_colls.append(coll)
+
+        # 增设低角度硬质金属掠射高光灯（Raking Grazing Light），让 10~25mm 冲压微细节纤毫毕现！
+        rake_lights = [
+            ("Rake_Key_Low", (wp_center[0] + wp_ext[0] * 0.95, wp_center[1] - wp_ext[1] * 1.45, wp_center[2] + 0.65), 1100.0, 1.4, (1.0, 0.95, 0.88)),
+            ("Rake_Rim_Side", (wp_center[0] - wp_ext[0] * 0.90, wp_center[1] - wp_ext[1] * 1.55, wp_center[2] + 1.80), 950.0, 1.2, (0.84, 0.92, 1.0)),
+        ]
+        rake_objs = []
+        t_wp_v = Vector((float(wp_center[0]), float(wp_center[1]), float(wp_center[2])))
+        for lname, lpos, energy, lsize, lcol in rake_lights:
+            ld = bpy.data.lights.new(name=lname, type="AREA")
+            ld.energy = energy
+            ld.size = lsize
+            ld.color = lcol
+            lo = bpy.data.objects.new(name=lname, object_data=ld)
+            bpy.context.collection.objects.link(lo)
+            lo.location = Vector(lpos)
+            lo.rotation_mode = "QUATERNION"
+            lo.rotation_quaternion = (t_wp_v - lo.location).to_track_quat("-Z", "Y")
+            rake_objs.append(lo)
+
+        wp_obj.data.materials[0] = mat_opaque
+        d_wp = max(3.2, wp_radius * 2.15)
+        hx_w = 0.5 * float(wp_ext[0])
+        hy_w = 0.5 * float(wp_ext[1])
+        hz_w = 0.5 * float(wp_ext[2])
+
+        # Detail 1: 纯工件 3/4 完整轮廓与轮拱/机舱全景
+        c_d1 = _create_camera(
+            "Cam_Detail_BareOverview",
+            (float(wp_center[0] + d_wp * 0.72), float(wp_center[1] - d_wp * 0.78), float(wp_center[2] + d_wp * 0.42)),
+            (float(wp_center[0]), float(wp_center[1]), float(wp_center[2] - 0.05)),
+            lens=42.0,
+        )
+        # Detail 2: 侧门/圆孔包边卷唇 + 收尾内凹特写（低掠射视角近距放大）
+        hem_tgt = payload["detail_hem_target"] if "detail_hem_target" in payload else np.array([wp_center[0] + 0.15 * hx_w, wp_min[1] + 0.08, wp_center[2] + 0.06])
+        hem_cam = payload["detail_hem_cam"] if "detail_hem_cam" in payload else np.array([hem_tgt[0] + 0.85, wp_min[1] - 1.25, hem_tgt[2] + 0.42])
+        c_d2 = _create_camera(
+            "Cam_Detail_HemmingMacro",
+            (float(hem_cam[0]), float(hem_cam[1]), float(hem_cam[2])),
+            (float(hem_tgt[0]), float(hem_tgt[1]), float(hem_tgt[2])),
+            lens=52.0,
+        )
+        # Detail 3: 内腔底板座椅滑轨凹槽 / 导轨槽 & C2 内圆角高俯视特写
+        flr_tgt = (float(wp_center[0]), float(wp_center[1] - 0.12 * hy_w), float(wp_min[2] + 0.36 * wp_ext[2]))
+        c_d3 = _create_camera(
+            "Cam_Detail_FloorChannel",
+            (float(wp_center[0] + 0.48 * hx_w), float(wp_min[1] - 0.85), float(wp_max[2] + 1.28)),
+            flr_tgt,
+            lens=46.0,
+        )
+        # Detail 4: 侧围腰线/轮拱/凸台压窝掠射光微起伏特写
+        flank_tgt = (float(wp_center[0] - 0.18 * hx_w), float(wp_min[1] + 0.05), float(wp_center[2] + 0.02 * hz_w))
+        c_d4 = _create_camera(
+            "Cam_Detail_FlankRaking",
+            (float(wp_center[0] - 0.95 * hx_w), float(wp_min[1] - 1.18), float(wp_center[2] + 0.38)),
+            flank_tgt,
+            lens=50.0,
+        )
+
+        for cname, cam_o in [
+            ("detail1_bare_overview.png", c_d1),
+            ("detail2_hemming_macro.png", c_d2),
+            ("detail3_floor_channel.png", c_d3),
+            ("detail4_flank_raking.png", c_d4),
+        ]:
+            scene.camera = cam_o
+            scene.render.filepath = str(views_dir / cname)
+            bpy.ops.render.render(write_still=True)
+
+        # 还原 .blend 中机械臂与路径的正常可见性并移除临时特写灯
+        for coll in hidden_colls:
+            coll.hide_render = False
+        for lo in rake_objs:
+            bpy.data.objects.remove(lo, do_unlink=True)
+
     scene.camera = cam_iso1
     scene.frame_set(hero_frame)
     blend_path = Path(args.blend_out)
     blend_path.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_path), compress=True)
-    print(f"[Blender] 已导出 v4 .blend 与 4 视角 Cycles 渲染图 -> {blend_path}", flush=True)
+    print(f"[Blender] 已导出 v5 .blend 与多视角 Cycles 渲染图 -> {blend_path}", flush=True)
 
 
 if __name__ == "__main__":

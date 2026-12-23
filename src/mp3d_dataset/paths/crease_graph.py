@@ -316,9 +316,12 @@ class CreaseSeamGraph:
             feat_ang_list.append(np.full(len(bnd_edges), 70.0, dtype=np.float64))
 
         total_sharp_edges = sum(len(x) for x in feat_edges_list)
+        sharp_edge_frac = float(total_sharp_edges) / max(1.0, float(len(uniq_edges)))
 
-        # 源 C：光滑奇异 SDF / 曲面高曲率凹谷与肋脊链（当尖锐边偏少时启用，确保 Gyroid/Torus/Swiss 同样结构线丰沛！）
-        if total_sharp_edges < 1100:
+        # 源 C（v5 升级）：有符号离散平均曲率（Signed Mean Curvature）凹谷/凸脊与法向散度联合提取！
+        # 当模型为光滑 C2 圆角冲压壳体或奇异 SDF（锐角边比例偏低或总数 < 4500）时自动互补激活，
+        # 优先锁定内凹圆角谷底（h_signed > 0：内底角/顶角/座椅滑轨槽底）与显著凸脊（包边/腰线）！
+        if total_sharp_edges < 4500 or sharp_edge_frac < 0.045:
             u_e = uniq_edges[:, 0]
             v_e = uniq_edges[:, 1]
             deg = np.bincount(u_e, minlength=n_w) + np.bincount(v_e, minlength=n_w)
@@ -329,7 +332,8 @@ class CreaseSeamGraph:
                     + np.bincount(v_e, weights=V_w[u_e, d], minlength=n_w)
                 )
             nb_mean = nb_sum / np.maximum(deg[:, None], 1.0)
-            lap_mag = np.linalg.norm(V_w - nb_mean, axis=1)
+            lap_vec = nb_mean - V_w  # 指向邻域质心：凹谷处与朝外法向同向！
+            lap_mag = np.linalg.norm(lap_vec, axis=1)
 
             v_nsum = np.zeros_like(V_w)
             v_ncnt = np.zeros(n_w, dtype=np.float64)
@@ -338,28 +342,41 @@ class CreaseSeamGraph:
                 v_ncnt += np.bincount(vid_k, minlength=n_w)
                 for d in range(3):
                     v_nsum[:, d] += np.bincount(vid_k, weights=FN_w[:, d], minlength=n_w)
-            n_coherence = np.linalg.norm(v_nsum, axis=1) / np.maximum(v_ncnt, 1.0)
+            v_nlen = np.linalg.norm(v_nsum, axis=1)
+            n_coherence = v_nlen / np.maximum(v_ncnt, 1.0)
             n_div = np.clip(1.0 - n_coherence, 0.0, 1.0)
+            v_nunit = v_nsum / np.maximum(v_nlen[:, None], 1e-8)
 
-            curv_score = (lap_mag / max(float(np.percentile(lap_mag, 90)), 1e-6)) + 1.6 * (
+            # 有符号曲率加权：内凹圆角折谷（h_signed > 0）赋予 1.45x 权重，凸棱赋予 0.85x 权重！
+            h_signed = np.sum(lap_vec * v_nunit, axis=1)
+            signed_mag = 1.45 * np.maximum(h_signed, 0.0) + 0.85 * np.maximum(-h_signed, 0.0) + 0.35 * lap_mag
+
+            curv_score = (signed_mag / max(float(np.percentile(signed_mag, 90)), 1e-6)) + 1.65 * (
                 n_div / max(float(np.percentile(n_div, 90)), 1e-6)
             )
-            thr_c = float(np.percentile(curv_score, 74.0))
+            pct_thr = 74.0 if (total_sharp_edges < 1100 or sharp_edge_frac < 0.025) else 82.0
+            thr_c = float(np.percentile(curv_score, pct_thr))
+            thr_hi = float(np.percentile(curv_score, 84.0))
             hi_v = curv_score >= thr_c
             ridge_mask = hi_v[u_e] & hi_v[v_e]
             ridge_edges = uniq_edges[ridge_mask]
             if len(ridge_edges) > 0:
                 feat_edges_list.append(ridge_edges)
-                feat_sharp_list.append(np.zeros(len(ridge_edges), dtype=bool))
+                # 曲率显著的 C2 圆角凹谷或高曲率肋脊均标记为结构特征边，确保高分光滑网格内腔折痕充分入图！
+                strong_val = (
+                    ((h_signed[ridge_edges[:, 0]] + h_signed[ridge_edges[:, 1]]) > 0.0)
+                    | (0.5 * (curv_score[ridge_edges[:, 0]] + curv_score[ridge_edges[:, 1]]) >= thr_hi)
+                )
+                feat_sharp_list.append(strong_val)
                 ridge_angs = np.clip(
                     np.rad2deg(
                         np.arccos(
                             np.clip(1.0 - 0.5 * (n_div[ridge_edges[:, 0]] + n_div[ridge_edges[:, 1]]), 0.0, 1.0)
                         )
                     )
-                    * 2.0,
-                    18.0,
-                    75.0,
+                    * 2.2,
+                    20.0,
+                    78.0,
                 )
                 feat_ang_list.append(ridge_angs)
 
@@ -571,13 +588,13 @@ class CreaseSeamGraph:
                 return False
             return wp_col.capsule_collides(origin + 0.05 * direction, origin + dist_m * direction, probe_r, 0.0)
 
-        if n_nodes > 2600:
+        if n_nodes > 3400:
             degs = np.array([len(a) for a in self.adj])
             prio = np.nonzero((degs >= 2) & self.node_is_sharp)[0]
             rest = np.nonzero(~((degs >= 2) & self.node_is_sharp))[0]
-            if len(prio) > 2200:
-                prio = rng.choice(prio, size=2200, replace=False)
-            n_rest = max(0, 2600 - len(prio))
+            if len(prio) > 2800:
+                prio = rng.choice(prio, size=2800, replace=False)
+            n_rest = max(0, 3400 - len(prio))
             if len(rest) > n_rest:
                 rest = rng.choice(rest, size=n_rest, replace=False)
             eval_ids = np.concatenate([prio, rest])

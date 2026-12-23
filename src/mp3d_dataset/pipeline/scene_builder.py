@@ -24,6 +24,7 @@ from ..geometry.automotive import generate_automotive_shell
 from ..geometry.exotic_sdf import generate_exotic_shell
 from ..geometry.industrial_csg import generate_industrial_shell
 from ..geometry.mesh_postprocess import postprocess_and_decompose
+from ..geometry.micro_details import compute_surface_detail_audit
 from ..geometry.portal_shells import tighten_portals_and_augment_cavities
 from ..geometry.real_biw import is_real_biw_subtype, load_real_biw_shell
 from ..paths.crease_graph import LENGTH_TIERS, classify_length_tier, classify_path_morphology
@@ -103,10 +104,12 @@ class SceneBuildConfig:
     traj_dt_s: float = 0.035
     coacd_threshold: float = 0.068
     coacd_max_hulls: int = 64
-    sdf_grid_resolution: int = 58
+    sdf_grid_resolution: int = 84
     max_interior_j123_span_rad: float = 0.75
     real_robot_ratio: float = 0.74
     min_required_paths: int = 100
+    enable_v5_micro_details: bool = True
+    detail_strength: float = 1.0
     max_retries: int = 8
 
 
@@ -139,17 +142,32 @@ def build_single_scene(
                 # 若在无真实资产目录环境下自动退回程序化白车身
                 guide.topology_subtype = "suv_biw"
                 shell_parts, shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = (
-                    generate_automotive_shell(guide, rng)
+                    generate_automotive_shell(
+                        guide,
+                        rng,
+                        enable_v5_micro_details=cfg.enable_v5_micro_details,
+                        detail_strength=cfg.detail_strength,
+                    )
                 )
             else:
                 shell_mesh, portals, corner_zones, guide, workpiece_source, (max_open_m, open_ratio) = real_res
         elif cfg.topology_family == "automotive_biw":
             shell_parts, shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = (
-                generate_automotive_shell(guide, rng)
+                generate_automotive_shell(
+                    guide,
+                    rng,
+                    enable_v5_micro_details=cfg.enable_v5_micro_details,
+                    detail_strength=cfg.detail_strength,
+                )
             )
         elif cfg.topology_family == "industrial_csg":
             shell_parts, shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = (
-                generate_industrial_shell(guide, rng)
+                generate_industrial_shell(
+                    guide,
+                    rng,
+                    enable_v5_micro_details=cfg.enable_v5_micro_details,
+                    detail_strength=cfg.detail_strength,
+                )
             )
         else:
             shell_mesh, shell_hulls, portals, corner_zones, (max_open_m, open_ratio) = generate_exotic_shell(
@@ -158,6 +176,8 @@ def build_single_scene(
                 grid_res=cfg.sdf_grid_resolution,
                 coacd_threshold=cfg.coacd_threshold,
                 max_convex_hull=cfg.coacd_max_hulls,
+                enable_v5_micro_details=cfg.enable_v5_micro_details,
+                detail_strength=cfg.detail_strength,
             )
 
         if len(portals) < 2 or len(shell_mesh.faces) < 100:
@@ -304,9 +324,13 @@ def build_single_scene(
             if crease_ratio < min_cr_req:
                 last_reason = f"结构折痕/二面角路径占比过低 ({crease_ratio * 100:.1f}% < {min_cr_req * 100:.0f}%)"
                 continue
+        elif attempt < cfg.max_retries - 2 and crease_ratio < 0.48:
+            last_reason = f"小规模验证场景结构折痕路径占比偏低 ({crease_ratio * 100:.1f}% < 48%)"
+            continue
 
-        # Step 5: 对程序化 CSG/BIW 在扫掠保护包络外可选增广腔内挡板；真实白车身原汁原味保真不破坏！
-        if shell_parts is not None and baffle_count > 0:
+        # Step 5: 仅当使用旧版硬块 CSG（shell_parts 非空且未启用 v5 光滑雕塑壳体）时才执行后置方盒挡板；
+        # v5 光滑微细节壳体已在规划前 C2 熔接全部加强肋，严禁后置硬贴直角方盒！
+        if shell_parts is not None and (not cfg.enable_v5_micro_details) and baffle_count > 0:
             swept = build_swept_volume_index(
                 kins=kins,
                 joint_trajectories=plan.joint_trajectories,
@@ -365,6 +389,10 @@ def build_single_scene(
         real_cad_count = sum(1 for r in robots if bool(r.asset_model_key))
         robot_model_names = [r.asset_model_key if r.asset_model_key else r.family for r in robots]
 
+        detail_audit = shell_mesh.metadata.get("v5_detail_audit")
+        if not isinstance(detail_audit, dict):
+            detail_audit = compute_surface_detail_audit(visual_mesh, None, 0)
+
         meta = SceneMetadata(
             scene_id=cfg.scene_id,
             split=cfg.split,
@@ -414,7 +442,11 @@ def build_single_scene(
             crease_seam_ratio=round(float(crease_ratio), 4),
             length_tier_counts=dict(tier_cnts),
             shape_class_counts=dict(shape_cnts),
-            schema_version="4.2",
+            detail_displacement_rms_mm=float(detail_audit.get("detail_displacement_rms_mm", 0.0)),
+            sharp_edge_ratio=float(detail_audit.get("sharp_edge_ratio", 0.0)),
+            mean_curvature_p90=float(detail_audit.get("mean_curvature_p90", 0.0)),
+            num_mfg_features=int(detail_audit.get("num_mfg_features", 0)),
+            schema_version="5.0" if cfg.enable_v5_micro_details else "4.2",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)
