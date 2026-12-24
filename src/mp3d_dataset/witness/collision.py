@@ -246,6 +246,50 @@ def check_inter_robot_collision(
     return check_packed_inter_collision(pack_capsules(caps_a), pack_capsules(caps_b), margin=margin)
 
 
+def make_tip_coal_shape(geom_type: str, base_radius: float, height: float):
+    """
+    构造局部坐标系下的精确锥体 coal 碰撞原语（底面位于 z = -h/2，尖端 Apex 位于 z = +h/2）：
+    - `"cone"` -> 精确解析圆锥 `coal.Cone(base_radius, height)`；
+    - `"tri_pyramid"` -> 精确 4 顶点 4 三角面正三棱锥 `coal.Convex`。
+    """
+    r = max(1e-4, float(base_radius))
+    h = max(1e-4, float(height))
+    if geom_type == "tri_pyramid":
+        angs = np.array([0.0, 2.0 * np.pi / 3.0, 4.0 * np.pi / 3.0], dtype=np.float64)
+        verts = np.vstack([
+            np.column_stack([r * np.cos(angs), r * np.sin(angs), np.full(3, -0.5 * h)]),
+            np.array([[0.0, 0.0, 0.5 * h]], dtype=np.float64),
+        ])
+        faces = ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))
+        pts = coal.StdVec_Vec3s()
+        for row in verts:
+            pts.append(row)
+        tris = coal.StdVec_Triangle()
+        for tri in faces:
+            tris.append(coal.Triangle(tri[0], tri[1], tri[2]))
+        return coal.Convex(pts, tris)
+    return coal.Cone(r, h)
+
+
+def canonical_z_align_matrix(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+    """
+    计算将局部 +Z 严格对齐至 (p1 - p0) 的确定性正交旋转矩阵（优先固定局部 +Y 垂直于折弯平面，
+    确保正三棱锥在 Pinocchio/coal/URDF/Blender 四端滚转角 100% 严格一致！）。
+    """
+    v = np.asarray(p1, dtype=np.float64) - np.asarray(p0, dtype=np.float64)
+    vn = float(np.linalg.norm(v))
+    if vn < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    z_ax = v / vn
+    ref_y = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if abs(float(np.dot(z_ax, ref_y))) > 0.92:
+        ref_y = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    x_ax = np.cross(ref_y, z_ax)
+    x_ax /= max(1e-8, float(np.linalg.norm(x_ax)))
+    y_ax = np.cross(z_ax, x_ax)
+    return np.column_stack([x_ax, y_ax, z_ax])
+
+
 def _capsule_to_coal(p0: np.ndarray, p1: np.ndarray, radius: float) -> Tuple[coal.Capsule, coal.Transform3s]:
     """
     将世界系端点与半径极速转换为 coal.Capsule 与 coal.Transform3s。
@@ -298,6 +342,8 @@ class WorkpieceCoalCollider:
         self._identity = coal.Transform3s(np.eye(3), np.zeros(3))
         self._dist_req = coal.DistanceRequest()
         self._col_req = coal.CollisionRequest()
+        self._point_sphere = coal.Sphere(1e-5)
+        self._identity_rot = np.eye(3, dtype=np.float64)
         self.bvh: Optional[coal.BVHModelOBBRSS] = None
         self.num_triangles: int = 0
         self.mesh_aabb_min: np.ndarray = np.full(3, np.inf, dtype=np.float64)
@@ -415,29 +461,118 @@ class WorkpieceCoalCollider:
                 return True
         return False
 
-    def robot_collides(
+    def point_closest_distance(self, pt: np.ndarray) -> Tuple[float, np.ndarray]:
+        """计算单个 3D 世界点到工件精确三角网格（BVH）或凸包群的无偏最短欧氏距离与最近表面点。"""
+        p = np.asarray(pt, dtype=np.float64)
+        if self.bvh is not None:
+            res = coal.DistanceResult()
+            d = float(coal.distance(self._point_sphere, coal.Transform3s(self._identity_rot, p), self.bvh, self._identity, self._dist_req, res))
+            cp = np.asarray(res.getNearestPoint2(), dtype=np.float64)
+            return max(0.0, d + 1e-5), cp
+        if self.num_hulls == 0:
+            return float("inf"), p.copy()
+        min_d = float("inf")
+        best_cp = p.copy()
+        res = coal.DistanceResult()
+        tf_p = coal.Transform3s(self._identity_rot, p)
+        for i in range(self.num_hulls):
+            res.clear()
+            d = float(coal.distance(self._point_sphere, tf_p, self.convex_shapes[i], self._identity, self._dist_req, res))
+            if d < min_d:
+                min_d = d
+                best_cp = np.asarray(res.getNearestPoint2(), dtype=np.float64)
+        return max(0.0, min_d + 1e-5), best_cp
+
+    def shape_min_distance(self, coal_shape, R_world: np.ndarray, mid_world: np.ndarray) -> float:
+        """计算精确 coal 原语（如圆锥 Cone / 正三角锥 Convex）到工件的有符号最短距离。"""
+        tf = coal.Transform3s(np.asarray(R_world, dtype=np.float64), np.asarray(mid_world, dtype=np.float64))
+        if self.bvh is not None:
+            res = coal.DistanceResult()
+            return float(coal.distance(coal_shape, tf, self.bvh, self._identity, self._dist_req, res))
+        if self.num_hulls == 0:
+            return float("inf")
+        min_d = float("inf")
+        res = coal.DistanceResult()
+        for i in range(self.num_hulls):
+            res.clear()
+            d = float(coal.distance(coal_shape, tf, self.convex_shapes[i], self._identity, self._dist_req, res))
+            if d < min_d:
+                min_d = d
+                if min_d <= -1e-4:
+                    return min_d
+        return min_d
+
+    def shape_collides(
         self,
-        capsules_world: Sequence[Tuple[np.ndarray, np.ndarray, float, int]],
+        coal_shape,
+        R_world: np.ndarray,
+        p0: np.ndarray,
+        p1: np.ndarray,
+        r_bound: float,
         clearance: float,
     ) -> bool:
-        """极速整臂-工件碰撞早停判定（倒序优先检测最易碰壁的末端工具与前臂，专供 IK/规划内循环）。"""
+        """
+        对精确圆锥（coal.Cone）或正三角锥（coal.Convex）执行严格含 security_margin 的精确碰撞判定！
+        """
+        pad = r_bound + max(0.0, float(clearance))
+        c_min = np.minimum(p0, p1) - pad
+        c_max = np.maximum(p0, p1) + pad
+        mid_w = 0.5 * (p0 + p1)
+        tf = coal.Transform3s(np.asarray(R_world, dtype=np.float64), mid_w)
+        if self.bvh is not None:
+            if np.any(c_max < self.mesh_aabb_min) or np.any(c_min > self.mesh_aabb_max):
+                return False
+            req = coal.CollisionRequest()
+            req.security_margin = max(0.0, float(clearance))
+            res = coal.CollisionResult()
+            return int(coal.collide(coal_shape, tf, self.bvh, self._identity, req, res)) > 0
+
+        if self.num_hulls == 0:
+            return False
+        cand_idx = np.nonzero(
+            np.all(self.aabb_max_arr >= c_min[None, :], axis=1)
+            & np.all(self.aabb_min_arr <= c_max[None, :], axis=1)
+        )[0]
+        if len(cand_idx) == 0:
+            return False
+        res = coal.DistanceResult()
+        for i in cand_idx:
+            res.clear()
+            d = float(coal.distance(coal_shape, tf, self.convex_shapes[int(i)], self._identity, self._dist_req, res))
+            if d < clearance:
+                return True
+        return False
+
+    def robot_collides(
+        self,
+        capsules_world: Sequence[Tuple],
+        clearance: float,
+    ) -> bool:
+        """极速整臂-工件碰撞早停判定（原生支持胶囊连杆 + 圆锥/正三角锥末端工具精确碰撞！）。"""
         if not self.has_geometry:
             return False
-        for p0, p1, r, _ in reversed(capsules_world):
-            if self.capsule_collides(p0, p1, r, clearance):
-                return True
+        for cap in reversed(capsules_world):
+            if len(cap) >= 6 and cap[4] is not None:
+                if self.shape_collides(cap[4], cap[5], cap[0], cap[1], cap[2], clearance):
+                    return True
+            else:
+                if self.capsule_collides(cap[0], cap[1], cap[2], clearance):
+                    return True
         return False
 
     def robot_min_distance(
         self,
-        capsules_world: Sequence[Tuple[np.ndarray, np.ndarray, float, int]],
+        capsules_world: Sequence[Tuple],
     ) -> float:
-        """计算整台机械臂（所有连杆+工具）到工件的精确最短距离。"""
+        """计算整台机械臂（胶囊连杆 + 圆锥/正三角锥末端工具）到工件的精确最短距离。"""
         if not self.has_geometry:
             return float("inf")
         min_d = float("inf")
-        for p0, p1, r, _ in reversed(capsules_world):
-            d = self.capsule_min_distance(p0, p1, r)
+        for cap in reversed(capsules_world):
+            if len(cap) >= 6 and cap[4] is not None:
+                d = self.shape_min_distance(cap[4], cap[5], 0.5 * (cap[0] + cap[1]))
+            else:
+                d = self.capsule_min_distance(cap[0], cap[1], cap[2])
             if d < min_d:
                 min_d = d
                 if min_d <= -1e-4:

@@ -329,6 +329,31 @@ def _create_capsule_mesh(name: str, length: float, radius: float, segs: int = 18
     return mesh
 
 
+def _create_cone_mesh(name: str, length: float, base_radius: float, segs: int = 24, smooth: bool = True) -> bpy.types.Mesh:
+    """构造底面在 z=-length/2、尖端 Apex 在 z=+length/2 的精确圆锥（segs=24）或正三角锥（segs=3）网格。"""
+    length = max(1e-4, float(length))
+    base_radius = max(1e-3, float(base_radius))
+    hl = 0.5 * length
+    verts: List[Tuple[float, float, float]] = []
+    for s in range(segs):
+        th = 2.0 * math.pi * s / segs
+        verts.append((base_radius * math.cos(th), base_radius * math.sin(th), -hl))
+    base_c_idx = segs
+    apex_idx = segs + 1
+    verts.append((0.0, 0.0, -hl))
+    verts.append((0.0, 0.0, hl))
+    faces: List[Tuple[int, ...]] = []
+    for s in range(segs):
+        sn = (s + 1) % segs
+        faces.append((s, sn, apex_idx))
+        faces.append((sn, s, base_c_idx))
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    mesh.polygons.foreach_set("use_smooth", [bool(smooth)] * len(mesh.polygons))
+    return mesh
+
+
 def _create_cylinder_mesh(name: str, length: float, radius: float, segs: int = 24) -> bpy.types.Mesh:
     length = max(1e-4, float(length))
     radius = max(1e-3, float(radius))
@@ -465,9 +490,12 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
         cap_p1 = payload[f"r{r_idx}_cap_p1"]
         cap_r = payload[f"r{r_idx}_cap_r"]
         cap_jids = payload[f"r{r_idx}_cap_jids"]
+        cap_gtypes = payload[f"r{r_idx}_cap_gtypes"] if f"r{r_idx}_cap_gtypes" in payload else None
+        cap_quat_wxyz = payload[f"r{r_idx}_cap_quat_wxyz"] if f"r{r_idx}_cap_quat_wxyz" in payload else None
         j_pos = payload[f"r{r_idx}_joint_pos"]
         j_axis = payload[f"r{r_idx}_joint_axis"]
         tcp_pos = payload[f"r{r_idx}_tcp_pos"]
+        tip_apex_pos = payload[f"r{r_idx}_tip_apex_pos"] if f"r{r_idx}_tip_apex_pos" in payload else None
 
         # 2. 若存在真实 Isaac Sim CAD 多连杆网格，直接以 7 个真实机械臂铸件连杆动画渲染！
         cad_dir = (proj_root / cad_rel) if (cad_rel and str(proj_root)) else Path("")
@@ -511,9 +539,21 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
                 continue  # 增高钢柱已由 _build_pedestal_riser 精细构建
             seg_len = float(np.linalg.norm(cap_p1[0, c_idx] - cap_p0[0, c_idx]))
             rad = float(cap_r[c_idx])
+            gtype = str(cap_gtypes[c_idx]) if cap_gtypes is not None else "capsule"
+            use_exact_quat = False
             if jid == 0:
                 mesh = _create_cylinder_mesh(f"R{r_idx}_BaseColMesh", seg_len + 2.0 * rad, rad, segs=26)
                 mat = mat_cast_iron
+            elif jid == 7 and gtype in ("cone", "tri_pyramid"):
+                mesh = _create_cone_mesh(
+                    f"R{r_idx}_ToolTip_{gtype}_{c_idx}Mesh",
+                    seg_len,
+                    rad,
+                    segs=(3 if gtype == "tri_pyramid" else 24),
+                    smooth=(gtype == "cone"),
+                )
+                mat = mat_chrome
+                use_exact_quat = cap_quat_wxyz is not None
             elif jid == 7:
                 mesh = _create_capsule_mesh(f"R{r_idx}_ToolCap{c_idx}Mesh", seg_len, rad, segs=16)
                 mat = mat_chrome if c_idx == n_caps - 1 else mat_cast_iron
@@ -524,6 +564,9 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
             obj = bpy.data.objects.new(f"R{r_idx}_Link{jid}_Part{c_idx}", mesh)
             r_coll.objects.link(obj)
             obj.data.materials.append(mat)
+            if jid == 7 and gtype == "cone":
+                es_c = obj.modifiers.new("EdgeSplit", "EDGE_SPLIT")
+                es_c.split_angle = math.radians(40.0)
             obj.rotation_mode = "QUATERNION"
             frames_to_key = [0] if jid == 0 else list(range(num_frames))
             for f_i in frames_to_key:
@@ -531,7 +574,11 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
                 b = cap_p1[f_i, c_idx]
                 mid = 0.5 * (a + b)
                 obj.location = Vector((float(mid[0]), float(mid[1]), float(mid[2])))
-                obj.rotation_quaternion = _quat_align_z_to_vec(b - a)
+                if use_exact_quat:
+                    qw, qx, qy, qz = cap_quat_wxyz[f_i, c_idx]
+                    obj.rotation_quaternion = Quaternion((float(qw), float(qx), float(qy), float(qz)))
+                else:
+                    obj.rotation_quaternion = _quat_align_z_to_vec(b - a)
                 if len(frames_to_key) > 1:
                     obj.keyframe_insert(data_path="location", frame=f_i + 1)
                     obj.keyframe_insert(data_path="rotation_quaternion", frame=f_i + 1)
@@ -554,8 +601,8 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
                     drum.keyframe_insert(data_path="location", frame=f_i + 1)
                     drum.keyframe_insert(data_path="rotation_quaternion", frame=f_i + 1)
 
-        # 4. 末端 TCP 发光指示小球
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=10, ring_count=6, radius=0.018)
+        # 4. 末端 TCP 发光指示小球（5mm 纤巧指示点）+ 锥尖到 TCP 的 5~10mm 发光激光外延指示线！
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=10, ring_count=6, radius=0.0048)
         tcp_obj = bpy.context.active_object
         tcp_obj.name = f"R{r_idx}_TCP_Tip"
         tcp_obj.data.materials.append(mat_tcp_glow)
@@ -565,6 +612,23 @@ def _build_animated_robots(payload: dict, proj_root: Path) -> None:
             tp = tcp_pos[f_i]
             tcp_obj.location = Vector((float(tp[0]), float(tp[1]), float(tp[2])))
             tcp_obj.keyframe_insert(data_path="location", frame=f_i + 1)
+
+        if tip_apex_pos is not None:
+            ext_len0 = float(np.linalg.norm(tcp_pos[0] - tip_apex_pos[0]))
+            if ext_len0 >= 0.003:
+                pin_mesh = _create_cylinder_mesh(f"R{r_idx}_TCP_ExtPinMesh", ext_len0, 0.0018, segs=10)
+                pin_obj = bpy.data.objects.new(f"R{r_idx}_TCP_ExtensionBeam", pin_mesh)
+                r_coll.objects.link(pin_obj)
+                pin_obj.data.materials.append(mat_tcp_glow)
+                pin_obj.rotation_mode = "QUATERNION"
+                for f_i in range(num_frames):
+                    a_p = tip_apex_pos[f_i]
+                    b_p = tcp_pos[f_i]
+                    mid_p = 0.5 * (a_p + b_p)
+                    pin_obj.location = Vector((float(mid_p[0]), float(mid_p[1]), float(mid_p[2])))
+                    pin_obj.rotation_quaternion = _quat_align_z_to_vec(b_p - a_p)
+                    pin_obj.keyframe_insert(data_path="location", frame=f_i + 1)
+                    pin_obj.keyframe_insert(data_path="rotation_quaternion", frame=f_i + 1)
 
 
 def _build_target_paths(payload: dict) -> None:
@@ -588,11 +652,11 @@ def _build_target_paths(payload: dict) -> None:
     )
     cd_mand_std = bpy.data.curves.new(name="Mandatory_Concave_Standard", type="CURVE")
     cd_mand_std.dimensions = "3D"
-    cd_mand_std.bevel_depth = 0.0112
+    cd_mand_std.bevel_depth = 0.0056
     cd_mand_std.bevel_resolution = 3
     cd_mand_l4 = bpy.data.curves.new(name="Mandatory_Concave_L4Backbone", type="CURVE")
     cd_mand_l4.dimensions = "3D"
-    cd_mand_l4.bevel_depth = 0.0148
+    cd_mand_l4.bevel_depth = 0.0072
     cd_mand_l4.bevel_resolution = 3
 
     mats: Dict[str, bpy.types.Material] = {}
@@ -604,11 +668,11 @@ def _build_target_paths(payload: dict) -> None:
         mats[f"{zname}_L4"] = _make_pbr_material(
             f"Mat_Zone_{zname}_L4", rgba, metallic=0.05, roughness=0.12, emission_strength=6.0
         )
-        for is_l4, rad in ((False, 0.0082), (True, 0.0138)):
+        for is_l4, rad in ((False, 0.0044), (True, 0.0068)):
             tag = "L4Backbone" if is_l4 else "Standard"
             cd = bpy.data.curves.new(name=f"Paths_{zname}_{tag}", type="CURVE")
             cd.dimensions = "3D"
-            cd.bevel_depth = rad  # L4 >= 1.0m 超长骨干接缝 13.8mm 醒目加粗，中短缝 8.2mm 锐利清透！
+            cd.bevel_depth = rad  # v5.2 纤细管径适配 5~15mm 极紧贴面路径，杜绝视觉穿墙感！
             cd.bevel_resolution = 3
             curves_by_key[(zname, is_l4)] = cd
 

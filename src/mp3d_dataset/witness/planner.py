@@ -40,6 +40,7 @@ from ..paths.surface_seams import (
     SurfaceQueryHelper,
     SurfaceZoneBank,
     count_adjacent_walls,
+    measure_exact_surface_distances,
     resample_and_orient_seam,
     sample_zone_surface_walk_at_seed,
     snap_and_verify_surface_seam,
@@ -245,7 +246,7 @@ def evaluate_corridor_narrowness(
             dq[:4] = rng.uniform(-delta_rad, delta_rad, size=4)
             q_p = np.clip(q0 + dq, kin.q_min, kin.q_max)
             caps = kin.fk_capsules_world(q_p)
-            if not wp_collider.robot_collides(caps, 0.005):
+            if not wp_collider.robot_collides(caps, 0.002):
                 survived += 1
             total += 1
     return float(survived / max(1, total))
@@ -731,7 +732,7 @@ def _track_seam_from_anchor(
         new_hi = np.maximum(j123_hi, q_k[:3])
         if max_j123_span_rad is not None and float(np.max(new_hi - new_lo)) > max_j123_span_rad:
             break
-        if invalid_fn(q_k) or not _edge_collision_free(q_prev, q_k, invalid_fn, step_rad=0.045):
+        if invalid_fn(q_k) or not _edge_collision_free(q_prev, q_k, invalid_fn, step_rad=0.036):
             break
         j123_lo, j123_hi = new_lo, new_hi
         fwd_qs.append(q_k)
@@ -758,7 +759,7 @@ def _track_seam_from_anchor(
         new_hi = np.maximum(j123_hi, q_k[:3])
         if max_j123_span_rad is not None and float(np.max(new_hi - new_lo)) > max_j123_span_rad:
             break
-        if invalid_fn(q_k) or not _edge_collision_free(q_prev, q_k, invalid_fn, step_rad=0.045):
+        if invalid_fn(q_k) or not _edge_collision_free(q_prev, q_k, invalid_fn, step_rad=0.036):
             break
         j123_lo, j123_hi = new_lo, new_hi
         bwd_qs.append(q_k)
@@ -1039,7 +1040,7 @@ def _track_adaptive_corner(
             ok
             and float(np.max(np.abs(qk - q_prev))) <= 0.38
             and (not invalid_fn(qk))
-            and _edge_collision_free(q_prev, qk, invalid_fn, step_rad=0.045)
+            and _edge_collision_free(q_prev, qk, invalid_fn, step_rad=0.036)
         ):
             return qk
         # 遇墙/窗框局部擦边时做 3 次毫秒级腕部（J4/J5/J6）微扰避障救援
@@ -1055,7 +1056,7 @@ def _track_adaptive_corner(
                 ok2
                 and float(np.max(np.abs(qk2 - q_prev))) <= 0.42
                 and (not invalid_fn(qk2))
-                and _edge_collision_free(q_prev, qk2, invalid_fn, step_rad=0.045)
+                and _edge_collision_free(q_prev, qk2, invalid_fn, step_rad=0.036)
             ):
                 return qk2
         return None
@@ -1650,7 +1651,7 @@ def solve_free_space_witness(
                                 continue
                     _, q_nat0 = kin_0.fk_tcp(q_pos0)
                     R_nat0 = Rotation.from_quat(q_nat0).as_matrix()
-                    if float(np.dot(R_nat0[:, 2], R_raw_all[anc0, :, 2])) < 0.08:
+                    if float(np.dot(R_nat0[:, 2], R_raw_all[anc0, :, 2])) < 0.25:
                         continue
                     picked_nat = (anc0, R_nat0)
                     break
@@ -1923,29 +1924,29 @@ def solve_free_space_witness(
         return True
 
     # ========================================================================
-    # Phase-0 (v5.1): 强制优先求解全模型高复杂度内凹二面角/直角/锐角接缝！
-    # 全部可解内凹接缝优先锁入结果集后，再严格按原有 L4->L3->L2->L1 六区规则补满剩余路径！
+    # Phase-0 (v5.2): 强制优先求解全模型工业级随形板件接缝！
+    # 完整保持 panel_seams.py 的左右对称成对优先顺序，不拆散对称伙伴；
+    # 全部可解板件接缝优先锁入结果集后，再严格按原有 L4->L3->L2->L1 六区规则补满剩余路径！
     # ========================================================================
+    from ..paths.panel_seams import regularize_conformal_seam, trim_occluded_sections
+
     mandatory_cands = [c for c in candidate_paths if getattr(c.meta, "is_mandatory_concave_seam", False)]
     regular_cands = [c for c in candidate_paths if not getattr(c.meta, "is_mandatory_concave_seam", False)]
-    # 按最尖锐内角与最长骨架优先排序（确保顶盖纵梁、跨横梁门槛缝、机舱/尾箱角与奇异体锐角谷最先落地！）
-    mandatory_cands.sort(key=lambda c: (float(getattr(c.meta, "concave_angle_deg", 180.0)), -float(c.arc_lengths[-1])))
-    max_mandatory_cap = max(6, int(round(target_num_paths * 0.28)))
+    max_mandatory_cap = max(8, int(round(target_num_paths * 0.30)))
     for m_cand in mandatory_cands:
         if len(selected_paths) >= target_num_paths or num_mandatory_concave_paths >= max_mandatory_cap:
             break
         m_len = float(m_cand.arc_lengths[-1])
-        m_min_keep = min(0.22, max(0.12, m_len * 0.45))
+        m_min_keep = min(0.20, max(0.14, m_len * 0.45))
         _try_accept_candidate(
             m_cand,
             forced_min_len=m_min_keep,
             allow_natural_rescue=True,
-            sep_override=0.075,
+            sep_override=0.055,
             is_mandatory_phase=True,
         )
 
-    # Phase-0.5 (v5.1): 窄孔可达内腔定向内凹接缝补采（专攻 2 孔奇异体与极深内腔！）
-    # 若预采的全局强制内凹接缝受限于极少孔位尚未达标，直接沿已穿洞内腔骨架 KDTree 定向提取全部可达锐角/直角内凹缝！
+    # Phase-0.5 (v5.2): 窄孔可达内腔定向内凹接缝补采（专攻 2 孔奇异体与极深内腔，同样执行保角随形规整与遮挡裁剪！）
     min_mand_target = max(4, int(round(target_num_paths * 0.14)))
     if (
         num_mandatory_concave_paths < min_mand_target
@@ -1960,14 +1961,22 @@ def solve_free_space_witness(
         for rp_m, od_m, tz_m, zn_m, ang_m, _ in reach_mand:
             if len(selected_paths) >= target_num_paths or num_mandatory_concave_paths >= max_mandatory_cap:
                 break
-            st_m = float(rng.uniform(0.034, 0.044))
-            sn_m = snap_and_verify_surface_seam(rp_m, od_m, surf_helper, wp_collider, target_standoff_m=st_m, max_allowed_dist_m=0.072)
+            reg_p, reg_n = regularize_conformal_seam(rp_m, od_m, step_m=path_step_m)
+            st_m = float(rng.uniform(0.0075, 0.0125))
+            sn_m = snap_and_verify_surface_seam(
+                reg_p, reg_n, surf_helper, wp_collider,
+                target_standoff_m=st_m, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
+            )
             if sn_m is None:
                 continue
             sp_m, asd_m = sn_m
-            if len(sp_m) != len(tz_m):
-                idx_tz = np.linspace(0, len(tz_m) - 1, len(sp_m)).round().astype(int)
-                tz_m = tz_m[idx_tz].copy()
+            idx_tz = np.linspace(0, len(reg_n) - 1, len(sp_m)).round().astype(int)
+            rn_m = reg_n[idx_tz].copy()
+            tr_m = trim_occluded_sections(sp_m, rn_m, wp_collider, portals_list, min_keep_len_m=0.18)
+            if tr_m is None:
+                continue
+            sp_m, rn_m = tr_m
+            tz_m = -rn_m
             if float(np.min(np.linalg.norm(sp_m[:, None, :] - base_pos_m[None, :, :], axis=2))) < 0.38:
                 continue
             try:
@@ -1975,7 +1984,7 @@ def solve_free_space_witness(
             except ValueError:
                 continue
             lm = float(arc_m[-1])
-            if len(pts_m) < 4 or lm < 0.16:
+            if len(pts_m) < 4 or lm < 0.18:
                 continue
             meta_rm = TargetPathMeta(
                 path_id=-1,
@@ -2003,13 +2012,13 @@ def solve_free_space_witness(
             )
             _try_accept_candidate(
                 TargetPath(meta=meta_rm, positions=pts_m, quaternions_xyzw=q_m, arc_lengths=arc_m),
-                forced_min_len=min(0.18, max(0.10, lm * 0.45)),
+                forced_min_len=min(0.18, max(0.14, lm * 0.45)),
                 allow_natural_rescue=True,
-                sep_override=0.065,
+                sep_override=0.060,
                 is_mandatory_phase=True,
             )
 
-        # Phase-0.6 (v5.1): 极窄孔洞内腔锐角折谷自然姿态直连收割（专治 2 孔 0.52m 奇异体极限狭窄走廊！）
+        # Phase-0.6 (v5.2): 极窄孔洞内腔锐角折谷自然姿态直连收割（同样经过保角随形规整与遮挡裁剪！）
         if num_mandatory_concave_paths < min_mand_target and interior_tree_keys:
             m_tcp_pts: List[np.ndarray] = []
             m_tcp_meta: List[Tuple[int, int, int]] = []
@@ -2061,21 +2070,27 @@ def solve_free_space_witness(
                             rng=rng,
                             allow_vertical_climb=False,
                             allow_perimeter_turn=True,
-                            min_arc_m=0.12,
+                            min_arc_m=0.14,
                         )
                         if tr_c_res is None:
                             continue
                         rp_c, od_c, tz_c, ang_c = tr_c_res
-                        st_c = float(rng.uniform(0.034, 0.044))
+                        reg_pc, reg_nc = regularize_conformal_seam(rp_c, od_c, step_m=path_step_m)
+                        st_c = float(rng.uniform(0.0075, 0.0125))
                         sn_c = snap_and_verify_surface_seam(
-                            rp_c, od_c, surf_helper, wp_collider, target_standoff_m=st_c, max_allowed_dist_m=0.068
+                            reg_pc, reg_nc, surf_helper, wp_collider,
+                            target_standoff_m=st_c, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
                         )
                         if sn_c is None:
                             continue
                         sp_c, asd_c = sn_c
-                        if len(sp_c) != len(tz_c):
-                            idx_t = np.linspace(0, len(tz_c) - 1, len(sp_c)).round().astype(int)
-                            tz_c = tz_c[idx_t].copy()
+                        idx_t = np.linspace(0, len(reg_nc) - 1, len(sp_c)).round().astype(int)
+                        rn_c = reg_nc[idx_t].copy()
+                        tr_ok = trim_occluded_sections(sp_c, rn_c, wp_collider, portals_list, min_keep_len_m=0.14)
+                        if tr_ok is None:
+                            continue
+                        sp_c, rn_c = tr_ok
+                        tz_c = -rn_c
                         if float(np.min(np.linalg.norm(sp_c[:, None, :] - base_pos_m[None, :, :], axis=2))) < 0.38:
                             continue
                         try:
@@ -2103,7 +2118,7 @@ def solve_free_space_witness(
                                     continue
                             _, q_nat_c = kin_c.fk_tcp(q_pos_c)
                             R_nat_c = Rotation.from_quat(q_nat_c).as_matrix()
-                            if float(np.dot(R_nat_c[:, 2], -ent_c.free_normal)) < 0.04:
+                            if float(np.dot(R_nat_c[:, 2], -ent_c.free_normal)) < 0.22:
                                 continue
                             picked_c = (r_c, h_c, sn_nid_c, q_pos_c, R_nat_c)
                             break
@@ -2130,9 +2145,9 @@ def solve_free_space_witness(
                         pts_t = pts_c[s_i : e_i + 1].copy()
                         quats_t = quats_fx[s_i : e_i + 1].copy()
                         arc_t = (arc_c[s_i : e_i + 1] - arc_c[s_i]).copy()
-                        d_fc, _, _ = surf_helper.nearest_surface(pts_t)
+                        d_fc = measure_exact_surface_distances(pts_t, surf_helper, wp_collider)
                         asd_t = float(np.mean(d_fc))
-                        if asd_t > 0.068:
+                        if asd_t < 0.0048 or asd_t > 0.0155 or float(np.max(d_fc)) > 0.021:
                             continue
                         direction = 1 if rng.random() < 0.5 else -1
                         q_exec = q_seg.copy() if direction == 1 else q_seg[::-1].copy()
@@ -2277,8 +2292,11 @@ def solve_free_space_witness(
                     bf_fails += 1
                     continue
                 rp_l, od_l, tz_l, _ = cg_l
-                st_l = float(rng.uniform(0.036, 0.048))
-                sn_l = snap_and_verify_surface_seam(rp_l, od_l, surf_helper, wp_collider, target_standoff_m=st_l, max_allowed_dist_m=0.066)
+                st_l = float(rng.uniform(0.007, 0.013))
+                sn_l = snap_and_verify_surface_seam(
+                    rp_l, od_l, surf_helper, wp_collider,
+                    target_standoff_m=st_l, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
+                )
                 if sn_l is None:
                     bf_fails += 1
                     continue
@@ -2378,10 +2396,11 @@ def solve_free_space_witness(
                 tier_consec_fails[need_tier] += 1
                 continue
             raw_pts, off_dirs, tool_z, _ = cg_res
-            standoff = float(rng.uniform(0.036, 0.048))
-            max_sd = 0.066 if need_tier in ("L4_backbone", "L3_long") else 0.060
+            standoff = float(rng.uniform(0.007, 0.013))
+            max_sd = 0.015
             snapped_res = snap_and_verify_surface_seam(
-                raw_pts, off_dirs, surf_helper, wp_collider, target_standoff_m=standoff, max_allowed_dist_m=max_sd
+                raw_pts, off_dirs, surf_helper, wp_collider,
+                target_standoff_m=standoff, max_allowed_dist_m=max_sd, max_point_dist_m=0.020,
             )
             if snapped_res is None:
                 tier_consec_fails[need_tier] += 1
@@ -2531,9 +2550,10 @@ def solve_free_space_witness(
                     if cg_tr is None:
                         continue
                     r_pts, o_dirs, tz_r, _ = cg_tr
-                    st_h = float(rng.uniform(0.036, 0.048))
+                    st_h = float(rng.uniform(0.007, 0.013))
                     sn_r = snap_and_verify_surface_seam(
-                        r_pts, o_dirs, surf_helper, wp_collider, target_standoff_m=st_h, max_allowed_dist_m=0.064
+                        r_pts, o_dirs, surf_helper, wp_collider,
+                        target_standoff_m=st_h, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
                     )
                     if sn_r is None:
                         continue
@@ -2605,7 +2625,7 @@ def solve_free_space_witness(
                                 continue
                         _, q_nat_c = kin_c.fk_tcp(q_pos_c)
                         R_nat_c = Rotation.from_quat(q_nat_c).as_matrix()
-                        if float(np.dot(R_nat_c[:, 2], -ent.free_normal)) < 0.05:
+                        if float(np.dot(R_nat_c[:, 2], -ent.free_normal)) < 0.22:
                             continue
                         picked_cg = (r_c, h_c, sn_c, q_pos_c, R_nat_c)
                         break
@@ -2636,9 +2656,9 @@ def solve_free_space_witness(
                     pts_t = pts_h[s_i : e_i + 1].copy()
                     quats_t = quats_fx[s_i : e_i + 1].copy()
                     arc_t = (arc_h[s_i : e_i + 1] - arc_h[s_i]).copy()
-                    d_fh, _, _ = surf_helper.nearest_surface(pts_t)
+                    d_fh = measure_exact_surface_distances(pts_t, surf_helper, wp_collider)
                     asd_t = float(np.mean(d_fh))
-                    if asd_t > 0.062:
+                    if asd_t < 0.0048 or asd_t > 0.0155 or float(np.max(d_fh)) > 0.021:
                         continue
 
                     direction = 1 if rng.random() < 0.5 else -1
@@ -2760,7 +2780,7 @@ def solve_free_space_witness(
                 if _is_spatially_overlapping(zname, seed_pt[None, :], is_long=False, sep_m=harv_sep):
                     continue
 
-                standoff = float(rng.uniform(0.036, 0.046))
+                standoff = float(rng.uniform(0.007, 0.013))
                 walk = sample_zone_surface_walk_at_seed(
                     seed_pt, seed_nrm, surf_helper, wp_collider, rng, target_len_m=tgt_l_h
                 )
@@ -2768,7 +2788,8 @@ def solve_free_space_witness(
                     continue
                 raw_pts, off_dirs, tool_z_raw = walk
                 snapped_res = snap_and_verify_surface_seam(
-                    raw_pts, off_dirs, surf_helper, wp_collider, target_standoff_m=standoff, max_allowed_dist_m=0.060
+                    raw_pts, off_dirs, surf_helper, wp_collider,
+                    target_standoff_m=standoff, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
                 )
                 if snapped_res is None:
                     continue
@@ -2803,7 +2824,7 @@ def solve_free_space_witness(
                             continue
                     _, q_nat_c = kin_c.fk_tcp(q_pos_c)
                     R_nat_c = Rotation.from_quat(q_nat_c).as_matrix()
-                    if float(np.dot(R_nat_c[:, 2], -seed_nrm)) < 0.05:
+                    if float(np.dot(R_nat_c[:, 2], -seed_nrm)) < 0.22:
                         continue
                     picked_anchor = (r_c, h_c, sn_c, q_pos_c, R_nat_c)
                     break
@@ -2832,9 +2853,9 @@ def solve_free_space_witness(
                 pts_trim = pts[s_i : e_i + 1].copy()
                 quats_trim = quats_fixed[s_i : e_i + 1].copy()
                 arc_trim = (arc[s_i : e_i + 1] - arc[s_i]).copy()
-                d_final_h, _, _ = surf_helper.nearest_surface(pts_trim)
+                d_final_h = measure_exact_surface_distances(pts_trim, surf_helper, wp_collider)
                 actual_surf_d = float(np.mean(d_final_h))
-                if actual_surf_d > 0.060:
+                if actual_surf_d < 0.0048 or actual_surf_d > 0.0155 or float(np.max(d_final_h)) > 0.021:
                     continue
 
                 direction = 1 if rng.random() < 0.5 else -1

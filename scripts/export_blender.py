@@ -186,9 +186,12 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         cap_p1 = np.zeros((F, n_caps, 3), dtype=np.float32)
         cap_r = np.array([float(c.radius) for c in kin.capsules_local], dtype=np.float32)
         cap_jids = np.array([int(c.parent_joint_idx) for c in kin.capsules_local], dtype=np.int32)
+        cap_gtypes = np.array([str(getattr(c, "geom_type", "capsule")) for c in kin.capsules_local])
+        cap_quat_wxyz = np.zeros((F, n_caps, 4), dtype=np.float32)
         j_pos = np.zeros((F, 6, 3), dtype=np.float32)
         j_axis = np.zeros((F, 6, 3), dtype=np.float32)
         tcp_pos = np.zeros((F, 3), dtype=np.float32)
+        tip_apex_pos = np.zeros((F, 3), dtype=np.float32)
         # v4 新增：导出 7 个连杆（base_link, link_1..link_6）的精确 Pinocchio 世界位姿供真实 Isaac CAD 网格渲染！
         link_pos = np.zeros((F, 7, 3), dtype=np.float32)
         link_quat_wxyz = np.zeros((F, 7, 4), dtype=np.float32)
@@ -209,6 +212,14 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
                 p1_w = M.rotation @ kin._cap_p1[ci] + M.translation
                 cap_p0[fi, ci] = p0_w
                 cap_p1[fi, ci] = p1_w
+                if kin._cap_local_R[ci] is not None:
+                    Rw = M.rotation @ kin._cap_local_R[ci]
+                    qw_xyzw = _Rot.from_matrix(Rw).as_quat()
+                    cap_quat_wxyz[fi, ci] = [qw_xyzw[3], qw_xyzw[0], qw_xyzw[1], qw_xyzw[2]]
+                    if int(cap_jids[ci]) == 7:
+                        tip_apex_pos[fi] = p1_w
+                else:
+                    cap_quat_wxyz[fi, ci] = [1.0, 0.0, 0.0, 0.0]
             for lk, lfid in enumerate(link_fids):
                 Ml = kin.data.oMf[lfid]
                 link_pos[fi, lk] = Ml.translation
@@ -219,6 +230,8 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
                 j_pos[fi, ji] = Mj.translation
                 j_axis[fi, ji] = Mj.rotation @ joint_local_axes[ji]
             tcp_pos[fi] = kin.data.oMf[kin.tcp_frame_id].translation
+            if float(np.linalg.norm(tip_apex_pos[fi])) < 1e-6:
+                tip_apex_pos[fi] = cap_p1[fi, n_caps - 1]
 
         bbox_min = np.minimum(bbox_min, cap_p0.reshape(-1, 3).min(axis=0) - 0.15)
         bbox_max = np.maximum(bbox_max, cap_p1.reshape(-1, 3).max(axis=0) + 0.15)
@@ -226,9 +239,12 @@ def _build_payload(scene_dir: Path, payload_path: Path, max_frames: int = 100) -
         arrays[f"r{r_idx}_cap_p1"] = cap_p1
         arrays[f"r{r_idx}_cap_r"] = cap_r
         arrays[f"r{r_idx}_cap_jids"] = cap_jids
+        arrays[f"r{r_idx}_cap_gtypes"] = cap_gtypes
+        arrays[f"r{r_idx}_cap_quat_wxyz"] = cap_quat_wxyz
         arrays[f"r{r_idx}_joint_pos"] = j_pos
         arrays[f"r{r_idx}_joint_axis"] = j_axis
         arrays[f"r{r_idx}_tcp_pos"] = tcp_pos
+        arrays[f"r{r_idx}_tip_apex_pos"] = tip_apex_pos
         arrays[f"r{r_idx}_link_pos"] = link_pos
         arrays[f"r{r_idx}_link_quat_wxyz"] = link_quat_wxyz
 

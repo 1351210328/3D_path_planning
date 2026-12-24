@@ -71,26 +71,31 @@ class InteriorCornerZone:
 
 @dataclass
 class ToolSpec:
-    """末端刚体工业工具参数（End-Effector Tool Specification）。"""
+    """末端刚体工业工具参数（End-Effector Tool Specification，v5.2 支持圆锥/正三角锥枪尖与尖端外延 TCP）。"""
 
     tool_type: str  # "straight_gun" | "angled_gun" | "l_bracket_tool"
     length: float  # 工具主干长度（m）
-    radius: float  # 工具胶囊体半径（m）
+    radius: float  # 工具主干胶囊体半径（m）
     bend_angle_rad: float  # 末端折弯角度（rad，直枪为 0）
-    tip_length: float  # 折弯后尖端段长度（m）
+    tip_length: float  # 折弯后尖端段总长（m，含尖端外延）
     tcp_offset_xyz: List[float]
     tcp_offset_quat_xyzw: List[float]
+    # v5.2 圆锥 / 三角锥末端扩展字段（默认兼容旧版）
+    tip_shape: str = "cone"  # "cone" | "tri_pyramid" | "capsule"
+    tip_base_radius: float = 0.017  # 锥体底面半径/外接圆半径（m）
+    tip_tcp_extension_m: float = 0.008  # 自锥体尖端沿 +Z_tcp 向外延长至 TCP 的距离（5~10 mm）
 
 
 @dataclass
 class LinkGeomSpec:
-    """连杆胶囊体碰撞几何参数（Link Capsule Geometry）。"""
+    """连杆/工具碰撞原语参数（支持 Capsule、Cone 与 TriPyramid 三种精确几何）。"""
 
     name: str
     parent_joint_idx: int  # 0: 底座，1~6: 连杆 1~6，7: 末端工具
-    p0_local: List[float]
-    p1_local: List[float]
-    radius: float
+    p0_local: List[float]  # 胶囊起点 / 锥体底面中心
+    p1_local: List[float]  # 胶囊终点 / 锥体尖端顶点（Apex）
+    radius: float          # 胶囊半径 / 锥体底面半径（三角锥为外接圆半径）
+    geom_type: str = "capsule"  # "capsule" | "cone" | "tri_pyramid"
 
 
 @dataclass
@@ -299,7 +304,7 @@ class SceneMetadata:
     num_mfg_features: int = 0
     num_mandatory_concave_paths: int = 0
     concave_dihedral_seam_ratio: float = 0.0
-    schema_version: str = "5.1"
+    schema_version: str = "5.2"
     units: Dict[str, str] = field(
         default_factory=lambda: {
             "length": "m",

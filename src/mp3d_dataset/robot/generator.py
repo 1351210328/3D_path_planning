@@ -71,15 +71,22 @@ def _sample_tool(rng: np.random.Generator, scale: float, prefer_f2: bool = True)
         tool_type = str(rng.choice(["angled_gun", "l_bracket_tool", "straight_gun"], p=[0.48, 0.28, 0.24]))
 
     s_clamped = float(np.clip(scale, 0.90, 1.12))
-    radius = float(rng.uniform(0.020, 0.025))
+    radius = float(rng.uniform(0.018, 0.023))
+    tip_shape = str(rng.choice(["cone", "tri_pyramid"]))
+    tip_tcp_ext = float(rng.uniform(0.005, 0.010))  # 严守 5~10 mm 锥尖外延至 TCP！
+    tip_base_r = (
+        float(rng.uniform(0.015, 0.019))
+        if tip_shape == "cone"
+        else float(rng.uniform(0.017, 0.021))
+    )
 
     if tool_type == "straight_gun":
         total_len = float(rng.uniform(0.44, 0.55) * s_clamped)
         bend_angle = 0.0
-        tip_len = 0.0
+        tip_len = float(rng.uniform(0.105, 0.135))
         tcp_xyz = [total_len, 0.0, 0.0]
         rot = Rotation.from_euler("y", np.pi / 2.0)
-        main_len = total_len
+        main_len = total_len - tip_len
     elif tool_type == "angled_gun":
         bend_angle = float(rng.uniform(np.deg2rad(30.0), np.deg2rad(46.0)))
         main_len = float(rng.uniform(0.35, 0.44) * s_clamped)
@@ -110,6 +117,9 @@ def _sample_tool(rng: np.random.Generator, scale: float, prefer_f2: bool = True)
         tip_length=float(tip_len),
         tcp_offset_xyz=[float(v) for v in tcp_xyz],
         tcp_offset_quat_xyzw=[float(v) for v in quat],
+        tip_shape=tip_shape,
+        tip_base_radius=float(tip_base_r),
+        tip_tcp_extension_m=float(tip_tcp_ext),
     )
 
 
@@ -456,35 +466,49 @@ def get_link_capsules_local(spec: ManipulatorSpec) -> List[LinkGeomSpec]:
             )
         )
 
-    # 末端刚体工业工具胶囊体（parent_joint_idx = 7 -> tool_link）
+    # 末端刚体工业工具碰撞体（parent_joint_idx = 7 -> tool_link）：
+    # v5.2 主枪杆为胶囊体 + 枪尖为精确圆锥（cone）或正三角锥（tri_pyramid），
+    # 锥体尖端（p1_local）后退 tip_tcp_extension_m（5~10 mm），使 TCP 精确位于锥尖外延 5~10 mm 处！
     t = spec.tool
     tcp_arr = np.asarray(t.tcp_offset_xyz, dtype=np.float64)
+    tip_shape = str(getattr(t, "tip_shape", "cone"))
+    tip_ext = float(getattr(t, "tip_tcp_extension_m", 0.008))
+    tip_base_r = float(getattr(t, "tip_base_radius", 0.017))
+
     if t.tool_type == "straight_gun":
-        split_pt = (tcp_arr * 0.65).tolist()
-        tip_end = (tcp_arr * max(0.86, 1.0 - 0.008 / max(1e-4, float(np.linalg.norm(tcp_arr))))).tolist()
+        tot_l = max(0.20, float(np.linalg.norm(tcp_arr)))
+        tip_dir = tcp_arr / tot_l
+        cone_h = float(np.clip(t.tip_length - tip_ext if t.tip_length > 0.05 else tot_l * 0.28, 0.075, tot_l * 0.42))
+        apex_pt = tcp_arr - tip_ext * tip_dir
+        base_pt = apex_pt - cone_h * tip_dir
+        # 枪杆胶囊末端略回退避免其半球包络溢出锥体底面
+        barrel_end = base_pt - min(0.010, 0.45 * t.radius) * tip_dir
         capsules.append(
             LinkGeomSpec(
                 name="tool_main_cap",
                 parent_joint_idx=7,
                 p0_local=[0.0, 0.0, 0.0],
-                p1_local=split_pt,
+                p1_local=barrel_end.tolist(),
                 radius=t.radius,
+                geom_type="capsule",
             )
         )
         capsules.append(
             LinkGeomSpec(
-                name="tool_tip_cap",
+                name="tool_tip_cone",
                 parent_joint_idx=7,
-                p0_local=split_pt,
-                p1_local=tip_end,
-                radius=min(0.011, max(0.008, t.radius * 0.45)),
+                p0_local=base_pt.tolist(),
+                p1_local=apex_pt.tolist(),
+                radius=(tip_base_r if tip_shape in ("cone", "tri_pyramid") else min(0.011, max(0.008, t.radius * 0.45))),
+                geom_type=(tip_shape if tip_shape in ("cone", "tri_pyramid") else "capsule"),
             )
         )
     else:
         bend_pt = np.array([t.length, 0.0, 0.0], dtype=np.float64)
         tip_vec = tcp_arr - bend_pt
-        tip_norm = float(np.linalg.norm(tip_vec))
-        tip_end = (bend_pt + tip_vec * max(0.84, 1.0 - 0.008 / max(1e-4, tip_norm))).tolist()
+        tip_norm = max(0.04, float(np.linalg.norm(tip_vec)))
+        tip_dir = tip_vec / tip_norm
+        apex_pt = tcp_arr - min(tip_ext, tip_norm * 0.35) * tip_dir
         capsules.append(
             LinkGeomSpec(
                 name="tool_main_cap",
@@ -492,15 +516,17 @@ def get_link_capsules_local(spec: ManipulatorSpec) -> List[LinkGeomSpec]:
                 p0_local=[0.0, 0.0, 0.0],
                 p1_local=bend_pt.tolist(),
                 radius=t.radius,
+                geom_type="capsule",
             )
         )
         capsules.append(
             LinkGeomSpec(
-                name="tool_tip_cap",
+                name="tool_tip_cone",
                 parent_joint_idx=7,
                 p0_local=bend_pt.tolist(),
-                p1_local=tip_end,
-                radius=min(0.011, max(0.008, t.radius * 0.45)),
+                p1_local=apex_pt.tolist(),
+                radius=(tip_base_r if tip_shape in ("cone", "tri_pyramid") else min(0.011, max(0.008, t.radius * 0.45))),
+                geom_type=(tip_shape if tip_shape in ("cone", "tri_pyramid") else "capsule"),
             )
         )
 

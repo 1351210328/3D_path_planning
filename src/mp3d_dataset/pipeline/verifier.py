@@ -275,8 +275,7 @@ def verify_scene_from_disk(
     if makespan <= 0.0:
         reasons.append("witness_makespan 非法")
 
-    # 5. 独立从磁盘视觉网格复核全部路径贴面距离（mm）、可行走廊存活率以及 v4.1/v4.2 尺度/内腔长缝分布指标
-    surf_q = SurfaceQueryHelper(vis_mesh, num_samples=20000, seed=101)
+    # 5. 独立从磁盘精确 BVH 网格复核全部路径无偏贴面距离（mm）、可行走廊存活率以及多尺度/内腔长缝分布指标
     path_surf_dists_mm: List[float] = []
     tot_len_v = 0.0
     non_str_len_v = 0.0
@@ -287,7 +286,11 @@ def verify_scene_from_disk(
     l3_int_v = 0
     crease_cnt_v = 0
     for p in paths:
-        d_s, _, _ = surf_q.nearest_surface(p.positions)
+        if wp_collider.has_geometry:
+            d_s = np.array([wp_collider.point_closest_distance(pt)[0] for pt in p.positions], dtype=np.float64)
+        else:
+            surf_q = SurfaceQueryHelper(vis_mesh, num_samples=20000, seed=101)
+            d_s, _, _ = surf_q.nearest_surface(p.positions)
         path_surf_dists_mm.append(float(np.mean(d_s)) * 1000.0)
         pl_v = float(np.sum(np.linalg.norm(np.diff(p.positions, axis=0), axis=1)))
         tot_len_v += pl_v

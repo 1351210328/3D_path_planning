@@ -575,16 +575,19 @@ class CreaseSeamGraph:
             nn_idx = nn_idx[:, None]
 
         wp_col = self.wp_collider
-        standoff_chk = 0.036
+        standoff_chk = 0.011
         probe_r = 0.012
 
         def _is_clear(pt: np.ndarray, nf: np.ndarray) -> bool:
             cand = pt + standoff_chk * nf
             if wp_col is None or not wp_col.has_geometry:
                 return True
-            if wp_col.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), 0.021, 0.0):
+            if wp_col.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), 0.0046, 0.0):
                 return False
-            if wp_col.capsule_collides(pt + 0.014 * nf, cand, 0.008, 0.0):
+            if wp_col.capsule_collides(pt + 0.003 * nf, cand, 0.0020, 0.0):
+                return False
+            # 确认枪尖后方有细锥进枪通道（5-10mm 外延 + 细长锥体净空预判）
+            if wp_col.capsule_collides(cand + 0.009 * nf, cand + 0.072 * nf, 0.0080, 0.0):
                 return False
             return True
 
@@ -861,21 +864,20 @@ class CreaseSeamGraph:
         n_cur: np.ndarray,
         p_cur: np.ndarray,
         zone_lock_interior: bool,
-        standoff_chk: float = 0.036,
+        standoff_chk: float = 0.011,
     ) -> Optional[np.ndarray]:
-        """为相邻折痕节点选取与当前自由侧法向连续、且不穿薄壁的平滑法向（支持冲压筋条处自适应微抬离缝 36~54mm！）。"""
+        """为相邻折痕节点选取与当前自由侧法向连续、且不穿薄壁的平滑法向（v5.2 紧贴面 11~17mm 自适应微抬）。"""
         p_nb = self.node_pos[nb_nid]
         wp_col = self.wp_collider
 
         def _seg_ok(cand_n: np.ndarray) -> bool:
             if wp_col is None or not wp_col.has_geometry:
                 return True
-            # 冲压白车身门槛/底板常有 1.5~2cm 局部加强筋，允许离缝平滑自适应微抬至 46~54mm 越过小筋条不截断！
-            for st in (standoff_chk, standoff_chk + 0.010, standoff_chk + 0.018):
+            for st in (standoff_chk, standoff_chk + 0.003, standoff_chk + 0.006):
                 a_off = p_cur + st * n_cur
                 b_off = p_nb + st * cand_n
-                if not wp_col.capsule_collides(b_off, b_off + np.array([0.0, 0.0, 1e-4]), 0.019, 0.0):
-                    if not wp_col.capsule_collides(a_off, b_off, 0.011, 0.0):
+                if not wp_col.capsule_collides(b_off, b_off + np.array([0.0, 0.0, 1e-4]), 0.0044, 0.0):
+                    if not wp_col.capsule_collides(a_off, b_off, 0.0035, 0.0):
                         return True
             return False
 

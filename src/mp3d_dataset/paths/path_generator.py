@@ -35,6 +35,11 @@ from .crease_graph import (
     classify_path_morphology,
 )
 from .guide_manifolds import GuideWorkspace
+from .panel_seams import (
+    extract_optimized_panel_seams,
+    regularize_conformal_seam,
+    trim_occluded_sections,
+)
 from .surface_seams import (
     INTERIOR_ZONES,
     SURFACE_ZONES,
@@ -42,6 +47,7 @@ from .surface_seams import (
     SurfaceQueryHelper,
     SurfaceZoneBank,
     count_adjacent_walls,
+    measure_exact_surface_distances,
     resample_and_orient_seam,
     sample_corner_zone_raw,
     sample_zone_surface_walk,
@@ -319,119 +325,141 @@ def generate_candidate_paths(
     cursor = 0
 
     # ========================================================================
-    # Phase-0 (v5.1): 强制优先生成全模型内凹二面角/直角/锐角接缝候选池！
-    # 来源 1：CreaseSeamGraph 通用内凹走廊提取（真实白车身 + 程序化白车身 + 工业多腔 + 奇异体通用）；
-    # 来源 2：显式注册的内腔结构折角 InteriorCornerZone（含前机舱减震塔根部、顶盖纵梁、地板横梁、尾箱角）。
+    # Phase-0 (v5.2 工业级板件接缝随形引擎):
+    # 1. 板件分割 + 相邻板件角接边界/搭接距离(<=18mm)筛选；
+    # 2. 沿板件接缝随形采样 + 保角双边规整（消除歪七扭八锯齿、忠实随板面起伏）；
+    # 3. 合并连续接缝 + 过滤孤立短路径 + 左右对称性检查与镜像补全 + 局部遮挡裁剪！
+    # （仅作用于强制接缝路径；后续 L4/L3/L2/L1 其他位置路径完全保留原有生成规则！）
     # ========================================================================
-    mandatory_raw_items: List[Tuple[np.ndarray, np.ndarray, np.ndarray, str, float]] = []
-    for m_pts, m_off, m_tz, m_zone, m_ang, _ in crease_graph.extract_mandatory_concave_seams(rng, max_seams=28):
-        mandatory_raw_items.append((m_pts, m_off, m_tz, m_zone, float(m_ang)))
-
-    for cz_item in (corner_zones or []):
-        if not cz_item.is_interior:
-            continue
-        zk = _classify_corner_zone(cz_item, body_min, body_max)
-        p_seq = [np.asarray(cz_item.p0, dtype=np.float64)]
-        if cz_item.l_bend_point is not None:
-            p_seq.append(np.asarray(cz_item.l_bend_point, dtype=np.float64))
-        p_seq.append(np.asarray(cz_item.p1, dtype=np.float64))
-        seg_pts_list = []
-        for k_s in range(len(p_seq) - 1):
-            dl = float(np.linalg.norm(p_seq[k_s + 1] - p_seq[k_s]))
-            ns = max(4, int(np.ceil(dl / max(step_m, 0.032))))
-            ts = np.linspace(0.0, 1.0, ns + 1)
-            ch = p_seq[k_s][None, :] + ts[:, None] * (p_seq[k_s + 1] - p_seq[k_s])[None, :]
-            seg_pts_list.append(ch if k_s == 0 else ch[1:])
-        cz_pts = np.vstack(seg_pts_list)
-        bis = np.asarray(cz_item.bisector_in, dtype=np.float64)
-        bis /= max(1e-8, float(np.linalg.norm(bis)))
-        cz_off = np.tile(bis[None, :], (len(cz_pts), 1))
-        mandatory_raw_items.append((cz_pts, cz_off, -cz_off, zk, 88.0))
+    opt_panel_seams = (
+        extract_optimized_panel_seams(
+            mesh=visual_mesh,
+            surf_helper=surf_helper,
+            wp_collider=wp_collider,
+            body_min=body_min,
+            body_max=body_max,
+            portals=portals_list,
+            corner_zones=corner_zones or [],
+            rng=rng,
+            step_m=step_m,
+            standoff_range_m=(0.0075, 0.0125),
+            max_seams=34,
+        )
+        if visual_mesh is not None and len(visual_mesh.faces) >= 20
+        else []
+    )
 
     mandatory_pts_dedup: List[np.ndarray] = []
-    for raw_m, off_m, tz_m, z_m, ang_m in mandatory_raw_items:
+
+    def _register_mandatory_seam(
+        sp_m: np.ndarray,
+        tz_m: np.ndarray,
+        z_m: str,
+        ang_m: float,
+        standoff_m: float,
+    ) -> None:
+        nonlocal next_id
+        if float(np.min(np.linalg.norm(sp_m[:, None, :] - base_positions[None, :, :], axis=2))) < 0.38:
+            return
+        mid_m = sp_m[len(sp_m) // 2]
+        ph_m = _best_portal_approach_dir(mid_m, portals_list, wp_collider, cav_center, want_cross_body=False) if portals_list else None
+        p_id_m = -1
+        tz_use = tz_m.copy()
+        if ph_m is not None:
+            v_ph, p_id_m = ph_m
+            # 轻柔导向入洞口（0.08），保持圆锥/三角锥尖端忠实对准接缝角平分线
+            tz_use = tz_use - 0.08 * v_ph[None, :]
+            tz_use /= np.maximum(np.linalg.norm(tz_use, axis=1, keepdims=True), 1e-8)
+            app_m = v_ph
+        else:
+            app_m = cav_center - mid_m
+
+        pts_m, quats_m, arc_m = resample_and_orient_seam(
+            sp_m, tz_use, step_m=step_m, roll_offset_rad=0.0, approach_hint_dir=app_m
+        )
+        len_m = float(arc_m[-1])
+        if len(pts_m) < 5 or len_m < 0.18 or len_m > 2.55:
+            return
+
+        if mandatory_pts_dedup:
+            ex_m = np.vstack(mandatory_pts_dedup)
+            st_m = max(1, len(pts_m) // 10)
+            dm_m = np.min(np.linalg.norm(ex_m[None, :, :] - pts_m[::st_m, None, :], axis=2), axis=1)
+            if float(np.mean(dm_m < 0.055)) > 0.62:
+                return
+
+        if visual_mesh is not None and len(visual_mesh.faces) > 0:
+            df_m = measure_exact_surface_distances(pts_m, surf_helper, wp_collider)
+            asd_m = float(np.mean(df_m))
+            if asd_m < 0.0048 or asd_m > 0.0155 or float(np.min(df_m)) < 0.0042 or float(np.max(df_m)) > 0.021:
+                return
+        else:
+            asd_m = standoff_m
+
+        tier_m = classify_length_tier(len_m)
+        shape_m, _, _, _ = classify_path_morphology(pts_m)
+        meta_m = TargetPathMeta(
+            path_id=next_id,
+            path_type=("interior_surface_handoff_seam" if len_m >= 0.70 else "deep_corner_pocket_seam"),
+            reachability_mode="narrow_corridor",
+            num_waypoints=len(pts_m),
+            total_length_m=len_m,
+            standoff_m=float(standoff_m),
+            max_feed_speed_mps=float(rng.uniform(0.18, 0.34)),
+            portal_id=int(p_id_m),
+            entry_portal_id=-1,
+            is_interior=True,
+            is_cross_body=False,
+            is_corner_seam=True,
+            surface_standoff_actual_m=float(asd_m),
+            corridor_survival_rate=1.0,
+            surface_zone=z_m if z_m in SURFACE_ZONES else "interior_floor_corner",
+            length_tier=tier_m,
+            shape_class=shape_m,
+            is_crease_seam=True,
+            is_mandatory_concave_seam=True,
+            concave_angle_deg=float(ang_m),
+            bidirectional=True,
+            splittable=True,
+        )
+        paths.append(TargetPath(meta=meta_m, positions=pts_m, quaternions_xyzw=quats_m, arc_lengths=arc_m))
+        mandatory_pts_dedup.append(pts_m[:: max(1, len(pts_m) // 10)].copy())
+        next_id += 1
+
+    for ps in opt_panel_seams:
         try:
-            standoff_m = float(rng.uniform(0.034, 0.044))
-            if visual_mesh is not None and len(visual_mesh.faces) > 0:
-                sn_m = snap_and_verify_surface_seam(
-                    raw_m, off_m, surf_helper, wp_collider, target_standoff_m=standoff_m, max_allowed_dist_m=0.074
-                )
-                if sn_m is None:
-                    continue
-                sp_m, asd_m = sn_m
-                if len(sp_m) != len(tz_m):
-                    idx_i = np.linspace(0, len(tz_m) - 1, len(sp_m)).round().astype(int)
-                    tz_m = tz_m[idx_i].copy()
-            else:
-                sp_m = raw_m
-                asd_m = standoff_m
-
-            if float(np.min(np.linalg.norm(sp_m[:, None, :] - base_positions[None, :, :], axis=2))) < 0.38:
-                continue
-
-            mid_m = sp_m[len(sp_m) // 2]
-            ph_m = _best_portal_approach_dir(mid_m, portals_list, wp_collider, cav_center, want_cross_body=False) if portals_list else None
-            p_id_m = -1
-            if ph_m is not None:
-                v_ph, p_id_m = ph_m
-                tz_m = tz_m - 0.16 * v_ph[None, :]
-                tz_m /= np.maximum(np.linalg.norm(tz_m, axis=1, keepdims=True), 1e-8)
-                app_m = v_ph
-            else:
-                app_m = cav_center - mid_m
-
-            pts_m, quats_m, arc_m = resample_and_orient_seam(
-                sp_m, tz_m, step_m=step_m, roll_offset_rad=0.0, approach_hint_dir=app_m
-            )
-            len_m = float(arc_m[-1])
-            if len(pts_m) < 5 or len_m < 0.20 or len_m > 2.50:
-                continue
-
-            # 强制内凹接缝内部空间去重（避免同一接缝重复生成两条完全重合的候选）
-            if mandatory_pts_dedup:
-                ex_m = np.vstack(mandatory_pts_dedup)
-                st_m = max(1, len(pts_m) // 10)
-                dm_m = np.min(np.linalg.norm(ex_m[None, :, :] - pts_m[::st_m, None, :], axis=2), axis=1)
-                if float(np.mean(dm_m < 0.08)) > 0.62:
-                    continue
-
-            if visual_mesh is not None and len(visual_mesh.faces) > 0:
-                df_m, _, _ = surf_helper.nearest_surface(pts_m)
-                asd_m = float(np.mean(df_m))
-                if asd_m > 0.072:
-                    continue
-
-            tier_m = classify_length_tier(len_m)
-            shape_m, _, _, _ = classify_path_morphology(pts_m)
-            meta_m = TargetPathMeta(
-                path_id=next_id,
-                path_type=("interior_surface_handoff_seam" if len_m >= 0.70 else "deep_corner_pocket_seam"),
-                reachability_mode="narrow_corridor",
-                num_waypoints=len(pts_m),
-                total_length_m=len_m,
-                standoff_m=float(standoff_m),
-                max_feed_speed_mps=float(rng.uniform(0.18, 0.34)),
-                portal_id=int(p_id_m),
-                entry_portal_id=-1,
-                is_interior=True,
-                is_cross_body=False,
-                is_corner_seam=True,
-                surface_standoff_actual_m=float(asd_m),
-                corridor_survival_rate=1.0,
-                surface_zone=z_m if z_m in SURFACE_ZONES else "interior_floor_corner",
-                length_tier=tier_m,
-                shape_class=shape_m,
-                is_crease_seam=True,
-                is_mandatory_concave_seam=True,
-                concave_angle_deg=float(ang_m),
-                bidirectional=True,
-                splittable=True,
-            )
-            paths.append(TargetPath(meta=meta_m, positions=pts_m, quaternions_xyzw=quats_m, arc_lengths=arc_m))
-            mandatory_pts_dedup.append(pts_m[:: max(1, len(pts_m) // 10)].copy())
-            next_id += 1
+            _register_mandatory_seam(ps.positions, ps.tool_z_dirs, ps.zone, ps.concave_angle_deg, ps.surface_dist_m)
         except Exception:
             continue
+
+    # 仅当极简/退化测试网格板件接缝提取不足 4 条时，回退由折痕图经保角随形规整与遮挡裁剪补足缺口
+    if len(mandatory_pts_dedup) < 4:
+        for m_pts, m_off, m_tz, m_zone, m_ang, _ in crease_graph.extract_mandatory_concave_seams(rng, max_seams=16):
+            if len(mandatory_pts_dedup) >= 12:
+                break
+            try:
+                reg_p, reg_n = regularize_conformal_seam(m_pts, m_off, step_m=step_m)
+                standoff_m = float(rng.uniform(0.0075, 0.0125))
+                if visual_mesh is not None and len(visual_mesh.faces) > 0:
+                    sn_m = snap_and_verify_surface_seam(
+                        reg_p, reg_n, surf_helper, wp_collider,
+                        target_standoff_m=standoff_m, max_allowed_dist_m=0.015, max_point_dist_m=0.020,
+                    )
+                    if sn_m is None:
+                        continue
+                    sp_m, _ = sn_m
+                    idx_i = np.linspace(0, len(reg_n) - 1, len(sp_m)).round().astype(int)
+                    rn_m = reg_n[idx_i].copy()
+                    tr_m = trim_occluded_sections(sp_m, rn_m, wp_collider, portals_list, min_keep_len_m=0.18)
+                    if tr_m is None:
+                        continue
+                    sp_m, rn_m = tr_m
+                    tz_use = -rn_m
+                else:
+                    sp_m, tz_use = reg_p, -reg_n
+                _register_mandatory_seam(sp_m, tz_use, m_zone, float(m_ang), standoff_m)
+            except Exception:
+                continue
 
     for tier, zname in plan_items:
         is_interior = zname in INTERIOR_ZONES
@@ -465,7 +493,7 @@ def generate_candidate_paths(
         for _ in range(10):
             try:
                 cursor += 1
-                standoff = float(rng.uniform(0.035, 0.046))
+                standoff = float(rng.uniform(0.007, 0.013))
                 portal_id = -1
                 v_portal_hint: Optional[np.ndarray] = None
                 is_crease = False
@@ -525,19 +553,18 @@ def generate_candidate_paths(
                     if ph is not None:
                         v_portal_hint, portal_id = ph
 
-                # 1. 精确贴面离缝投影（L4/L3 内腔折角长缝允许在冲压筋条/三面角处微抬，均值 <= 66mm）
-                max_surf_d = 0.066 if is_long_tier else 0.060
+                # 1. v5.2 极紧贴面离缝投影（均值 5~15 mm，局部三面死角允许至 20 mm！）
+                max_surf_d = 0.015
                 if visual_mesh is not None and len(visual_mesh.faces) > 0:
                     snapped_res = snap_and_verify_surface_seam(
-                        raw_pts, off_dirs, surf_helper, wp_collider, target_standoff_m=standoff, max_allowed_dist_m=max_surf_d
+                        raw_pts, off_dirs, surf_helper, wp_collider,
+                        target_standoff_m=standoff, max_allowed_dist_m=max_surf_d, max_point_dist_m=0.020,
                     )
                     if snapped_res is None:
                         continue
                     snapped_pts, actual_surf_d = snapped_res
                     # 若 snap_and_verify_surface_seam 对极个别三面角端点做了裁剪，保持 off_dirs / tool_z 长度一致
                     if len(snapped_pts) != len(tool_z):
-                        _, _, fn_snap = surf_helper.nearest_surface(snapped_pts)
-                        # 使用原首尾插值或保持指向表面
                         idx_interp = np.linspace(0, len(tool_z) - 1, len(snapped_pts)).round().astype(int)
                         tool_z = tool_z[idx_interp].copy()
                 else:
@@ -548,12 +575,12 @@ def generate_candidate_paths(
                 if float(np.min(dists_to_bases)) < 0.40:
                     continue
 
-                # 2. 面向入洞口柔和调姿（长缝仅施轻度向心引导，避免强扭单洞视线妨碍另一端换臂机器人接力！）
+                # 2. 面向入洞口柔和调姿（5-15mm 紧贴面下严格收紧倾角，保证圆锥/三角锥鼻尖顺直对准接缝！）
                 mid_p = snapped_pts[len(snapped_pts) // 2]
                 if is_interior:
                     approach_hint = v_portal_hint if v_portal_hint is not None else (cav_center - mid_p)
                     if v_portal_hint is not None:
-                        tilt_w = float(rng.uniform(0.14, 0.24)) if is_long_tier else float(rng.uniform(0.22, 0.36))
+                        tilt_w = float(rng.uniform(0.08, 0.14)) if is_long_tier else float(rng.uniform(0.10, 0.18))
                         tool_z = tool_z - tilt_w * v_portal_hint[None, :]
                         tz_m = np.mean(tool_z, axis=0)
                         tz_m /= max(1e-8, float(np.linalg.norm(tz_m)))
@@ -561,7 +588,7 @@ def generate_candidate_paths(
                             to_c = cav_center - mid_p
                             tc_n = float(np.linalg.norm(to_c))
                             if tc_n > 0.05:
-                                tool_z = tool_z - 0.32 * (to_c / tc_n)[None, :]
+                                tool_z = tool_z - 0.22 * (to_c / tc_n)[None, :]
                         tool_z /= np.maximum(np.linalg.norm(tool_z, axis=1, keepdims=True), 1e-8)
                     roll_off = float(rng.uniform(-0.20, 0.20))
                 else:
@@ -576,15 +603,15 @@ def generate_candidate_paths(
                     continue
 
                 if visual_mesh is not None and len(visual_mesh.faces) > 0:
-                    d_final, _, _ = surf_helper.nearest_surface(pts)
+                    d_final = measure_exact_surface_distances(pts, surf_helper, wp_collider)
                     actual_surf_d = float(np.mean(d_final))
-                    if actual_surf_d > max_surf_d:
+                    if actual_surf_d < 0.0048 or actual_surf_d > 0.0155 or float(np.min(d_final)) < 0.0042 or float(np.max(d_final)) > 0.021:
                         continue
                 if wp_collider is not None and wp_collider.has_geometry:
                     bad_pt = False
-                    step_chk = max(1, len(pts) // 10)
+                    step_chk = max(1, len(pts) // 12)
                     for pt_c in pts[::step_chk]:
-                        if wp_collider.capsule_collides(pt_c, pt_c + np.array([0.0, 0.0, 1e-4]), 0.020, 0.0):
+                        if wp_collider.capsule_collides(pt_c, pt_c + np.array([0.0, 0.0, 1e-4]), 0.0042, 0.0):
                             bad_pt = True
                             break
                     if bad_pt:

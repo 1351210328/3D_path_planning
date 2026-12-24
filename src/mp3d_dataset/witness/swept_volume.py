@@ -180,7 +180,8 @@ def build_swept_volume_index(
     seen_hashes: set = set()
 
     def _add_caps(caps) -> None:
-        for a, b, rad, _ in caps:
+        for cap in caps:
+            a, b, rad = cap[0], cap[1], cap[2]
             # 1.2cm 量化空间去重（自动折叠数百份重合的固定底座与静止连杆）
             key = (
                 int(round(a[0] * 80.0)),

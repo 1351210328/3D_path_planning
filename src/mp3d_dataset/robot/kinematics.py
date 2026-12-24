@@ -95,6 +95,20 @@ class RobotKinematics:
         self._cap_p0 = [np.asarray(c.p0_local, dtype=np.float64) for c in self.capsules_local]
         self._cap_p1 = [np.asarray(c.p1_local, dtype=np.float64) for c in self.capsules_local]
         self._cap_r = [float(c.radius) for c in self.capsules_local]
+        self._cap_jids = [int(c.parent_joint_idx) for c in self.capsules_local]
+        self._cap_gtype = [str(getattr(c, "geom_type", "capsule")) for c in self.capsules_local]
+        self._cap_coal_shapes = []
+        self._cap_local_R = []
+        for idx_c, c_spec in enumerate(self.capsules_local):
+            gt = self._cap_gtype[idx_c]
+            if gt in ("cone", "tri_pyramid"):
+                from ..witness.collision import canonical_z_align_matrix, make_tip_coal_shape
+                h_c = float(np.linalg.norm(self._cap_p1[idx_c] - self._cap_p0[idx_c]))
+                self._cap_coal_shapes.append(make_tip_coal_shape(gt, self._cap_r[idx_c], h_c))
+                self._cap_local_R.append(canonical_z_align_matrix(self._cap_p0[idx_c], self._cap_p1[idx_c]))
+            else:
+                self._cap_coal_shapes.append(None)
+                self._cap_local_R.append(None)
 
         # 精确计算 J2 肩部枢纽世界位置、零位法兰朝向与 J1 旋转方向符号（兼容全部 9 款真实工业机器人品牌！）
         q_zero = np.zeros(6, dtype=np.float64)
@@ -133,25 +147,35 @@ class RobotKinematics:
         pin.updateFramePlacement(self.model, self.data, self.tcp_frame_id)
         return se3_to_pose(self.data.oMf[self.tcp_frame_id])
 
-    def fk_capsules_world(self, q: np.ndarray) -> List[Tuple[np.ndarray, np.ndarray, float, int]]:
-        """计算全部碰撞胶囊体在世界坐标系中的端点、半径与所属关节索引。"""
+    def fk_capsules_world(self, q: np.ndarray) -> List[Tuple]:
+        """
+        计算全部连杆与末端工具碰撞体在世界系下的几何表示：
+        - 常规连杆胶囊体：返回 4 元组 `(p0_w, p1_w, r, jid)`；
+        - v5.2 圆锥/正三角锥末端：返回 6 元组 `(p0_w, p1_w, r, jid, coal_shape, R_world)`。
+        """
         q_arr = np.asarray(q, dtype=np.float64)
         pin.forwardKinematics(self.model, self.data, q_arr)
         pin.updateFramePlacements(self.model, self.data)
-        out: List[Tuple[np.ndarray, np.ndarray, float, int]] = []
+        out: List[Tuple] = []
         for idx, fid in enumerate(self.capsule_frame_ids):
             M = self.data.oMf[fid]
             R = M.rotation
             t = M.translation
-            out.append((R @ self._cap_p0[idx] + t, R @ self._cap_p1[idx] + t, self._cap_r[idx], self.capsules_local[idx].parent_joint_idx))
+            p0_w = R @ self._cap_p0[idx] + t
+            p1_w = R @ self._cap_p1[idx] + t
+            cs = self._cap_coal_shapes[idx]
+            if cs is not None:
+                out.append((p0_w, p1_w, self._cap_r[idx], self._cap_jids[idx], cs, R @ self._cap_local_R[idx]))
+            else:
+                out.append((p0_w, p1_w, self._cap_r[idx], self._cap_jids[idx]))
         return out
 
     def forearm_direction_world(self, q: np.ndarray) -> np.ndarray:
         """提取前臂主轴（link_4 胶囊体方向）在世界系下的单位方向向量，用于评估穿洞对齐度。"""
         caps = self.fk_capsules_world(q)
-        for p0, p1, _, jid in caps:
-            if jid == 4:
-                v = p1 - p0
+        for cap in caps:
+            if cap[3] == 4:
+                v = cap[1] - cap[0]
                 n = float(np.linalg.norm(v))
                 if n > 1e-6:
                     return v / n

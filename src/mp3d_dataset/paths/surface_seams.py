@@ -154,16 +154,19 @@ class SurfaceZoneBank:
             d_portal = np.full(len(p_sub), 9.9, dtype=np.float64)
 
         probe_r = 0.012
-        standoff_chk = 0.038
+        standoff_chk = 0.011
 
         def _is_clear_off(pt: np.ndarray, n_free: np.ndarray) -> bool:
             cand = pt + standoff_chk * n_free
-            if wp_collider is None:
+            if wp_collider is None or not wp_collider.has_geometry:
                 return True
-            if wp_collider.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), 0.022, 0.0):
+            if wp_collider.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), 0.0046, 0.0):
                 return False
-            # 不能穿透壁面回到墙里
-            if wp_collider.capsule_collides(pt + 0.014 * n_free, cand, 0.008, 0.0):
+            # 不能穿透薄壁回到墙内
+            if wp_collider.capsule_collides(pt + 0.003 * n_free, cand, 0.0020, 0.0):
+                return False
+            # 确认枪尖正后方存在无遮挡细锥入枪走廊（避免贴进对壁 < 8cm 死缝导致锥体塞不进）
+            if wp_collider.capsule_collides(cand + 0.009 * n_free, cand + 0.075 * n_free, 0.0080, 0.0):
                 return False
             return True
 
@@ -268,46 +271,107 @@ class SurfaceZoneBank:
                 self.zones_nrm[z] = np.asarray(buckets_n[z], dtype=np.float64)
 
 
+def measure_exact_surface_distances(
+    pts: np.ndarray,
+    surf_helper: SurfaceQueryHelper,
+    wp_collider: Optional[WorkpieceCoalCollider],
+) -> np.ndarray:
+    """优先采用 coal BVH 精确点-三角面距离测算每路点真实离缝（零采样偏差）；无 BVH 时回退 KDTree。"""
+    q = np.asarray(pts, dtype=np.float64)
+    if len(q) == 0:
+        return np.zeros((0,), dtype=np.float64)
+    if wp_collider is not None and wp_collider.has_geometry:
+        return np.array([wp_collider.point_closest_distance(p)[0] for p in q], dtype=np.float64)
+    d_kd, _, _ = surf_helper.nearest_surface(q)
+    return d_kd
+
+
 def snap_and_verify_surface_seam(
     raw_pts: np.ndarray,
     offset_dirs: np.ndarray,
     surf_helper: SurfaceQueryHelper,
     wp_collider: Optional[WorkpieceCoalCollider],
-    target_standoff_m: float = 0.038,
-    max_allowed_dist_m: float = 0.064,
+    target_standoff_m: float = 0.010,
+    max_allowed_dist_m: float = 0.015,
+    max_point_dist_m: float = 0.020,
+    min_wall_clear_m: float = 0.0048,
 ) -> Optional[Tuple[np.ndarray, float]]:
     """
-    将原始贴面骨架路点精确投影至工件真实表面离缝处，并用 coal/BVH 严格核验：
-    - 距最近碰撞壁面 >= 0.025m（为 Ø2.0cm 细锥形 F2 喷嘴 + 净空留足合法贴角空间）；
-    - 同时距真实表面均值 <= max_allowed_dist_m（保证视觉与几何上牢牢紧贴真实壁面！）。
+    v5.2 极紧贴面（均值 5~15 mm，局部三面死角允许微放至 18~20 mm）精确投影与 BVH 逐点核验器：
+    - 优先采用 `wp_collider.point_closest_distance` 获取亚毫米级精确三角面最近点，彻底消除 KDTree 采点偏高；
+    - 保证每个路点精确表面距离 >= 4.8 mm 且 <= 20.0 mm、整条路径均值严格落在 [5.0, 15.0] mm 区间内；
+    - 对尖锐三面内角夹逼点允许自适应微抬（+2~+9 mm，严格封顶 20 mm），仍不合法则自动裁剪最长合法子链！
     """
-    pts = np.asarray(raw_pts, dtype=np.float64).copy()
-    dirs = np.asarray(offset_dirs, dtype=np.float64)
-    dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-8)
+    pts_raw = np.asarray(raw_pts, dtype=np.float64)
+    dirs_raw = np.asarray(offset_dirs, dtype=np.float64)
+    dirs_raw = dirs_raw / np.maximum(np.linalg.norm(dirs_raw, axis=1, keepdims=True), 1e-8)
 
-    _, closest_pts, _ = surf_helper.nearest_surface(pts)
+    # 预密化原始折线至 <= 26mm 步距，避免高曲率奇异内腔或横梁拐角处因 60~80mm 粗弦切入壁面！
+    if len(pts_raw) >= 2:
+        p_sub = [pts_raw[0]]
+        d_sub = [dirs_raw[0]]
+        for k_s in range(len(pts_raw) - 1):
+            seg_v = pts_raw[k_s + 1] - pts_raw[k_s]
+            sl = float(np.linalg.norm(seg_v))
+            if sl > 0.026:
+                n_ins = min(8, int(np.ceil(sl / 0.024)))
+                for m_i in range(1, n_ins + 1):
+                    a = m_i / float(n_ins)
+                    p_sub.append((1.0 - a) * pts_raw[k_s] + a * pts_raw[k_s + 1])
+                    dv = (1.0 - a) * dirs_raw[k_s] + a * dirs_raw[k_s + 1]
+                    d_sub.append(dv / max(1e-8, float(np.linalg.norm(dv))))
+            else:
+                p_sub.append(pts_raw[k_s + 1])
+                d_sub.append(dirs_raw[k_s + 1])
+        pts = np.asarray(p_sub, dtype=np.float64)
+        dirs = np.asarray(d_sub, dtype=np.float64)
+    else:
+        pts = pts_raw.copy()
+        dirs = dirs_raw.copy()
+
+    use_bvh_exact = wp_collider is not None and wp_collider.has_geometry
+    if use_bvh_exact:
+        closest_pts = np.array([wp_collider.point_closest_distance(p)[1] for p in pts], dtype=np.float64)
+    else:
+        _, closest_pts, _ = surf_helper.nearest_surface(pts)
+
     snapped = np.zeros_like(pts)
     valid_mask = np.ones(len(pts), dtype=bool)
-    min_wall_clear = 0.023
+    eff_max_pt = max(float(max_point_dist_m), float(max_allowed_dist_m) + 0.004)
 
     for i in range(len(pts)):
         d_dir = dirs[i]
-        cand = closest_pts[i] + target_standoff_m * d_dir
-        if wp_collider is not None and wp_collider.has_geometry:
-            if wp_collider.capsule_collides(cand, cand + np.array([0.0, 0.0, 1e-4]), min_wall_clear, 0.0):
+        cand = closest_pts[i] + float(target_standoff_m) * d_dir
+        if use_bvh_exact:
+            d_c, cp_c = wp_collider.point_closest_distance(cand)
+            if d_c < min_wall_clear_m:
                 found = False
-                for extra in (0.008, 0.016, 0.024, 0.032, 0.042):
-                    c_try = closest_pts[i] + (target_standoff_m + extra) * d_dir
-                    if not wp_collider.capsule_collides(c_try, c_try + np.array([0.0, 0.0, 1e-4]), min_wall_clear, 0.0):
+                # 沿自由法向/角平分线微抬（兼顾 60° 锐角与三面内角，严格封顶 <= eff_max_pt！）
+                for extra in (0.002, 0.004, 0.006, 0.008, 0.011, 0.014):
+                    c_try = closest_pts[i] + (float(target_standoff_m) + extra) * d_dir
+                    dt_c, _ = wp_collider.point_closest_distance(c_try)
+                    if min_wall_clear_m <= dt_c <= eff_max_pt:
                         cand = c_try
                         found = True
                         break
                 if not found:
                     valid_mask[i] = False
+            elif d_c > eff_max_pt:
+                # 边缘拐点偏远时沿精确最近表面点拉回至目标离缝
+                v_back = cand - cp_c
+                vb_n = float(np.linalg.norm(v_back))
+                if vb_n > 1e-6:
+                    c_pull = cp_c + float(target_standoff_m) * (v_back / vb_n)
+                    dp_c, _ = wp_collider.point_closest_distance(c_pull)
+                    if min_wall_clear_m <= dp_c <= eff_max_pt:
+                        cand = c_pull
+                    else:
+                        valid_mask[i] = False
+                else:
+                    valid_mask[i] = False
         snapped[i] = cand
 
     if not np.all(valid_mask):
-        # 对尖锐三面内角极个别夹逼点，自动截取最长合法连续子链而非整条丢弃！
         best_s, best_e = 0, -1
         cur_s = -1
         for i, ok_v in enumerate(valid_mask):
@@ -318,14 +382,22 @@ def snap_and_verify_surface_seam(
                     best_s, best_e = cur_s, i
             else:
                 cur_s = -1
-        if (best_e - best_s + 1) < max(3, int(len(pts) * 0.65)):
+        if (best_e - best_s + 1) < max(3, int(len(pts) * 0.60)):
             return None
         snapped = snapped[best_s : best_e + 1]
 
-    final_dists, _, _ = surf_helper.nearest_surface(snapped)
+    final_dists = measure_exact_surface_distances(snapped, surf_helper, wp_collider)
     mean_d = float(np.mean(final_dists))
-    if mean_d > max_allowed_dist_m or float(np.max(final_dists)) > max_allowed_dist_m + 0.040:
+    if mean_d < 0.0048 or mean_d > float(max_allowed_dist_m) or float(np.max(final_dists)) > eff_max_pt + 0.001:
         return None
+
+    # 校验相邻 24mm 短路点连线中点不切入凸起壁面（防 5-15mm 紧贴面弦高啃壁！）
+    if use_bvh_exact and len(snapped) >= 2:
+        mids = 0.5 * (snapped[:-1] + snapped[1:])
+        for mp in mids:
+            if wp_collider.capsule_collides(mp, mp + np.array([0.0, 0.0, 1e-4]), 0.0020, 0.0):
+                return None
+
     return snapped, mean_d
 
 
@@ -377,11 +449,11 @@ def sample_zone_surface_walk_at_seed(
         tang = ref - float(np.dot(ref, n_cur)) * n_cur
     tang /= max(1e-8, float(np.linalg.norm(tang)))
 
-    step_walk = 0.062
-    n_steps = max(3, min(36, int(round(target_len_m / step_walk))))
+    step_walk = 0.042
+    n_steps = max(3, min(48, int(round(target_len_m / step_walk))))
     walk_pts = [p_cur]
     walk_nrms = [n_cur]
-    standoff_probe = 0.036
+    standoff_probe = 0.011
     # 为非折痕面板路径引入温和曲率漂移（弧线/微弯而非笔直巧克力棒！）
     arc_drift_rad = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.06, 0.22)) if rng.random() < 0.72 else 0.0
 
@@ -396,8 +468,8 @@ def sample_zone_surface_walk_at_seed(
                 tang /= tn0
         p_guess = p_cur + step_walk * tang
         d_s, nearest_p, nearest_n = surf_helper.nearest_surface(p_guess[None, :])
-        # 若跳出空洞缺口（最近表面距离 > 5.5cm），立刻平滑收尾，绝不跨空拉线！
-        if float(d_s[0]) > 0.055:
+        # 若跳出空洞缺口（最近表面距离 > 4.5cm），立刻平滑收尾，绝不跨空拉线！
+        if float(d_s[0]) > 0.045:
             break
         p_nxt = nearest_p[0]
         n_nxt = nearest_n[0]
@@ -409,13 +481,13 @@ def sample_zone_surface_walk_at_seed(
             break
         move = p_nxt - p_cur
         mlen = float(np.linalg.norm(move))
-        if mlen < 0.022 or mlen > step_walk * 1.85:
+        if mlen < 0.018 or mlen > step_walk * 1.85:
             break
-        # 验证相邻两离缝点连线无穿墙
+        # 验证相邻两 11mm 离缝点连线无穿墙
         if wp_collider is not None and wp_collider.has_geometry:
             a_off = p_cur + standoff_probe * n_cur
             b_off = p_nxt + standoff_probe * n_nxt
-            if wp_collider.capsule_collides(a_off, b_off, 0.015, 0.0):
+            if wp_collider.capsule_collides(a_off, b_off, 0.0040, 0.0):
                 break
         tang = move - float(np.dot(move, n_nxt)) * n_nxt
         tn = float(np.linalg.norm(tang))
@@ -564,15 +636,15 @@ def resample_and_orient_seam(
 
     arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
     total_len = float(arc[-1])
-    # v4.1: 取消 28 路点上限！短 L1 缝自动细化保证 >=4 点，超长 L4 骨干缝支持高达 92 路点精确保真！
-    eff_step = min(step_m, max(0.016, total_len / 3.0)) if total_len < 0.16 else step_m
-    n_samples = max(4, min(92, int(np.ceil(total_len / eff_step)) + 1))
+    # v5.2: 适配 20~24mm 加密步长，上限放宽至 130 路点确保 2.4m 超长缝在 5~15mm 紧贴面下零弦高啃壁！
+    eff_step = min(step_m, max(0.014, total_len / 3.0)) if total_len < 0.16 else step_m
+    n_samples = max(4, min(130, int(np.ceil(total_len / eff_step)) + 1))
     s_new = np.linspace(0.0, total_len, n_samples)
 
     p_new = np.column_stack([np.interp(s_new, arc, pts[:, d]) for d in range(3)])
     z_new = np.column_stack([np.interp(s_new, arc, tz[:, d]) for d in range(3)])
     if len(p_new) >= 5:
-        # 仅在平缓过渡点做轻度光滑，保留 L/U/Z/多折弯处的真实尖锐拐角！
+        # 极轻度平滑且仅限于近似直线段（cos > 0.94），严防在 5-15mm 紧贴面上向内拉偏啃进壁面！
         p_sm = p_new.copy()
         for k_s in range(1, len(p_new) - 1):
             v1 = p_new[k_s] - p_new[k_s - 1]
@@ -581,8 +653,8 @@ def resample_and_orient_seam(
             n2 = float(np.linalg.norm(v2))
             if n1 > 1e-5 and n2 > 1e-5:
                 cos_k = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
-                if cos_k > 0.88:
-                    p_sm[k_s] = 0.16 * p_new[k_s - 1] + 0.68 * p_new[k_s] + 0.16 * p_new[k_s + 1]
+                if cos_k > 0.94:
+                    p_sm[k_s] = 0.08 * p_new[k_s - 1] + 0.84 * p_new[k_s] + 0.08 * p_new[k_s + 1]
         p_new = p_sm
 
     z_new /= np.maximum(np.linalg.norm(z_new, axis=1, keepdims=True), 1e-8)

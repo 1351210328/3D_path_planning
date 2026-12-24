@@ -230,6 +230,7 @@ def build_single_scene(
             continue
 
         # Step 4: Portal-Hub 连续驻留 + RCM 内腔自适应长缝 + 1~3 臂 SLERP 接力多尺度见证解规划！
+        # v5.2: 圆锥/三角锥枪尖外延 5~10mm + 路径 5~15mm 极紧贴面，规划安全净空设为 3.5mm（防薄壁冲压板离散步微擦边，终检严守 >0mm 零碰撞！）
         max_ext_l4 = 1 if cfg.topology_family == "automotive_biw" else 0
         max_ext_l3 = 2 if cfg.topology_family == "automotive_biw" else 1
         plan = solve_free_space_witness(
@@ -240,7 +241,7 @@ def build_single_scene(
             rng=rng,
             wp_collider=wp_collider,
             portals=portals,
-            shell_clearance_m=0.008,
+            shell_clearance_m=0.0035,
             max_interior_j123_span_rad=cfg.max_interior_j123_span_rad,
             zone_bank=zone_bank,
             surf_helper=surf_helper,
@@ -454,7 +455,7 @@ def build_single_scene(
             num_mfg_features=int(detail_audit.get("num_mfg_features", 0)),
             num_mandatory_concave_paths=int(mandatory_concave_cnt),
             concave_dihedral_seam_ratio=round(float(mandatory_concave_ratio), 4),
-            schema_version="5.1" if cfg.enable_v5_micro_details else "4.2",
+            schema_version="5.2" if cfg.enable_v5_micro_details else "4.2",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)

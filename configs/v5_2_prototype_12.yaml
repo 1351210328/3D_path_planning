@@ -1,0 +1,120 @@
+# MP3D-Synth v5.2 极紧贴面（5-15 mm）+ 圆锥/正三角锥末端（锥尖外延 5-10 mm 为 TCP）12 例原型配置
+# 核心升级：
+# 1. 全路径贴面距离由 35-48mm 收紧至均值 5-15mm（局部三面死角允许微放至 18-20mm），步长加密至 24mm；
+# 2. 机械臂末端工具枪尖全面升级为精确圆锥（cone）或正三角锥（tri_pyramid），TCP 严格位于锥尖外延 5-10mm 处，
+#    coal BVH 精确碰撞 + URDF 网格导出 + Blender 实体锥体/激光外延线 1:1 完全对齐；
+# 3. 全面保留 v5.1 Phase-0 强制内凹接缝、内腔高频锐折细节及默认 Solid 全彩视图。
+dataset_name: "mp3d_v5_2_prototype_12"
+output_dir: "datasets/mp3d_v5_2_prototype_12"
+base_seed: 20261201
+workers: 12
+max_retries_per_scene: 8
+
+path_step_m: 0.024
+traj_dt_s: 0.035
+coacd_threshold: 0.068
+coacd_max_hulls: 64
+sdf_grid_resolution: 84
+real_robot_ratio: 0.75
+min_required_paths: 100
+enable_v5_micro_details: true
+detail_strength: 1.0
+
+splits:
+  train: 12
+  val: 0
+  test: 0
+
+topology_families:
+  automotive_biw: 0.50
+  industrial_csg: 0.25
+  exotic_topology: 0.25
+
+difficulties:
+  hard:
+    ratio: 1.0
+    num_robots: [3, 5]
+    num_paths: [102, 136]
+    handoff_path_ratio: [0.15, 0.28]
+    free_space_path_ratio: [0.06, 0.10]
+    multi_mode_ratio: 0.25
+    clearance_m: [0.016, 0.040]
+    baffle_count: [2, 4]
+    max_interior_j123_span_rad: 0.78
+
+explicit_scenes:
+  - scene_id: "scene_00000"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [4, 4]
+    num_paths: [110, 134]
+    min_required_paths: 105
+  - scene_id: "scene_00001"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [4, 4]
+    num_paths: [108, 130]
+    min_required_paths: 102
+  - scene_id: "scene_00002"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [3, 4]
+    num_paths: [104, 126]
+    min_required_paths: 100
+  - scene_id: "scene_00003"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_camry_sedan"
+    num_robots: [4, 5]
+    num_paths: [110, 134]
+    min_required_paths: 105
+  - scene_id: "scene_00004"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [3, 4]
+    num_paths: [106, 128]
+    min_required_paths: 100
+  - scene_id: "scene_00005"
+    topology_family: "automotive_biw"
+    topology_subtype: "van_frame"
+    num_robots: [4, 5]
+    num_paths: [110, 134]
+    min_required_paths: 102
+  - scene_id: "scene_00006"
+    topology_family: "industrial_csg"
+    topology_subtype: "fuselage_bulkhead"
+    num_robots: [4, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00007"
+    topology_family: "industrial_csg"
+    topology_subtype: "multi_chamber_vault"
+    num_robots: [3, 4]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00008"
+    topology_family: "industrial_csg"
+    topology_subtype: "flanged_pressure_hull"
+    num_robots: [3, 5]
+    num_paths: [102, 124]
+    min_required_paths: 100
+  - scene_id: "scene_00009"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    seed: 20261299
+    num_robots: [3, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00010"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    seed: 20261357
+    num_robots: [4, 4]
+    num_paths: [100, 120]
+    min_required_paths: 100
+  - scene_id: "scene_00011"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    seed: 20261423
+    num_robots: [3, 5]
+    num_paths: [100, 120]
+    min_required_paths: 100

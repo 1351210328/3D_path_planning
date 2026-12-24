@@ -30,7 +30,7 @@ def test_end_to_end_v3_build_and_zero_trust_verify(tmp_path: Path, family: str) 
         multi_mode_ratio=0.25,
         clearance_range=(0.018, 0.040),
         baffle_count_range=(2, 3),
-        path_step_m=0.036,
+        path_step_m=0.024,
         traj_dt_s=0.035,
         coacd_threshold=0.068,
         coacd_max_hulls=64,
@@ -57,10 +57,10 @@ def test_end_to_end_v3_build_and_zero_trust_verify(tmp_path: Path, family: str) 
     assert meta.num_robots <= 5
     assert meta.num_portals >= 2
     assert meta.num_interior_paths >= int(meta.num_paths * 0.70)
-    assert meta.avg_path_surface_dist_mm <= 64.0
+    assert 5.0 <= meta.avg_path_surface_dist_mm <= 15.5, f"贴面距离偏离 5-15mm: {meta.avg_path_surface_dist_mm:.2f}mm"
     assert meta.crease_seam_ratio >= 0.45
     assert meta.non_straight_length_ratio >= 0.25
-    assert meta.schema_version == "5.1"
+    assert meta.schema_version == "5.2"
     assert meta.num_mandatory_concave_paths >= 2
     if meta.num_long_backbone_paths >= 1:
         assert meta.interior_l4_ratio >= 0.50

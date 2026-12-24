@@ -179,8 +179,56 @@ def test_v5_1_universal_concave_dihedral_detector() -> None:
     assert len(seams) >= 3, f"强制内凹接缝提取不足: {len(seams)}"
 
 
+def test_v5_2_cone_and_tri_pyramid_tip_tcp_and_coal_exactness() -> None:
+    """严格检验 v5.2 圆锥与正三角锥末端几何、5-10mm 锥尖外延 TCP 与 coal BVH 精确碰撞距离。"""
+    from mp3d_dataset.robot.generator import generate_manipulator_spec, get_link_capsules_local
+    from mp3d_dataset.robot.kinematics import RobotKinematics
+    from mp3d_dataset.witness.collision import canonical_z_align_matrix, make_tip_coal_shape
+
+    # 1. 验证圆锥与正三角锥尖端到 TCP 精确外延 5~10 mm 且与 +Z_tcp 严格共线
+    rng = np.random.default_rng(202652)
+    seen_shapes = set()
+    for i in range(16):
+        spec = generate_manipulator_spec(i, rng, [1.5, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0])
+        assert spec.tool.tip_shape in ("cone", "tri_pyramid")
+        seen_shapes.add(spec.tool.tip_shape)
+        assert 0.005 <= spec.tool.tip_tcp_extension_m <= 0.010
+        caps = get_link_capsules_local(spec)
+        tip_caps = [c for c in caps if c.parent_joint_idx == 7 and c.geom_type in ("cone", "tri_pyramid")]
+        assert len(tip_caps) == 1
+        tc = tip_caps[0]
+        base_p = np.asarray(tc.p0_local, dtype=np.float64)
+        apex_p = np.asarray(tc.p1_local, dtype=np.float64)
+        tcp_p = np.asarray(spec.tool.tcp_offset_xyz, dtype=np.float64)
+        ext_vec = tcp_p - apex_p
+        ext_len = float(np.linalg.norm(ext_vec))
+        assert abs(ext_len - spec.tool.tip_tcp_extension_m) < 1e-5
+        cone_dir = (apex_p - base_p) / max(1e-8, float(np.linalg.norm(apex_p - base_p)))
+        assert float(np.dot(cone_dir, ext_vec / ext_len)) > 0.9999
+
+        kin = RobotKinematics(spec)
+        world_prims = kin.fk_capsules_world(kin.home_q)
+        cone_prims = [c for c in world_prims if len(c) >= 6 and c[3] == 7]
+        assert len(cone_prims) == 1
+
+    assert seen_shapes == {"cone", "tri_pyramid"}
+
+    # 2. 验证 coal.Cone 与 coal.Convex(正三角锥) 对 BVH 平面的精确距离与 security_margin
+    slab = trimesh.creation.box(extents=[1.0, 1.0, 0.1])
+    slab.apply_translation([0.0, 0.0, -0.05])
+    col = WorkpieceCoalCollider.from_trimesh(slab)
+    R_down = canonical_z_align_matrix(np.array([0.0, 0.0, 0.11]), np.array([0.0, 0.0, 0.01]))
+    for gt in ("cone", "tri_pyramid"):
+        sh = make_tip_coal_shape(gt, 0.018, 0.10)
+        p0, p1 = np.array([0.0, 0.0, 0.11]), np.array([0.0, 0.0, 0.01])
+        d_exact = col.shape_min_distance(sh, R_down, 0.5 * (p0 + p1))
+        assert abs(d_exact - 0.010) < 1e-4, f"{gt} 精确距面偏差过大: {d_exact}"
+        assert col.shape_collides(sh, R_down, p0, p1, 0.018, clearance=0.005) is False
+        assert col.shape_collides(sh, R_down, p0, p1, 0.018, clearance=0.015) is True
+
+
 def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
-    """对 v5.1 一体化程序化白车身（sports_coupe_biw）执行完整端到端生成与零信任 BVH 校验。"""
+    """对 v5.2 一体化程序化白车身（sports_coupe_biw）执行 5-15mm 贴面 + 锥体末端端到端零信任校验。"""
     cfg = SceneBuildConfig(
         scene_id="scene_v5_e2e_coupe",
         split="train",
@@ -195,7 +243,7 @@ def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
         multi_mode_ratio=0.25,
         clearance_range=(0.018, 0.040),
         baffle_count_range=(2, 3),
-        path_step_m=0.036,
+        path_step_m=0.024,
         traj_dt_s=0.035,
         sdf_grid_resolution=80,
         min_required_paths=16,
@@ -204,12 +252,81 @@ def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
         max_retries=6,
     )
     ok, meta, msg = build_single_scene(cfg, tmp_path)
-    assert ok and meta is not None, f"v5.1 程序化白车身端到端构建失败: {msg}"
+    assert ok and meta is not None, f"v5.2 程序化白车身端到端构建失败: {msg}"
     ver = verify_scene_from_disk(tmp_path / "train" / cfg.scene_id, collision_mode="bvh")
-    assert ver.passed, f"v5.1 零信任终检未通过: {ver.failure_reasons}"
+    assert ver.passed, f"v5.2 零信任终检未通过: {ver.failure_reasons}"
     assert ver.workpiece_collisions == 0 and ver.self_collisions == 0
-    assert meta.schema_version == "5.1"
+    assert meta.schema_version == "5.2"
+    assert 5.0 <= meta.avg_path_surface_dist_mm <= 15.5
     assert meta.num_mfg_features >= 16
     assert meta.num_mandatory_concave_paths >= 3
     assert meta.detail_displacement_rms_mm >= 3.0
     assert meta.exterior_sharp_edge_ratio < 0.04
+
+
+def test_v5_2_panel_seam_conformal_merge_and_symmetry() -> None:
+    """全面验证 v5.2 工业级板件接缝引擎：板件边界识别、保角随形去锯齿、连续断缝合并、短段过滤与左右对称补全！"""
+    from mp3d_dataset.geometry.anti_imprint import manifold_box, manifold_to_trimesh
+    from mp3d_dataset.paths.panel_seams import (
+        _merge_continuous_seams,
+        extract_optimized_panel_seams,
+        regularize_conformal_seam,
+    )
+
+    # 1. 构造左右严格对称的开放 U 型板件腔体 + 地板横向加强筋（检验板件识别、随形起伏与左右对称性！）
+    outer = manifold_box(np.array([-1.2, -0.75, 0.40]), np.array([1.2, 0.75, 1.30]))
+    inner = manifold_box(np.array([-1.1, -0.65, 0.50]), np.array([1.1, 0.65, 1.40]))
+    crossmember = manifold_box(np.array([-0.10, -0.65, 0.50]), np.array([0.10, 0.65, 0.58]))
+    mesh = manifold_to_trimesh((outer - inner) + crossmember)
+    wp_col = WorkpieceCoalCollider.from_trimesh(mesh)
+    sh = SurfaceQueryHelper(mesh, num_samples=16000, seed=52)
+    rng = np.random.default_rng(52)
+
+    seams = extract_optimized_panel_seams(
+        mesh=mesh,
+        surf_helper=sh,
+        wp_collider=wp_col,
+        body_min=mesh.bounds[0],
+        body_max=mesh.bounds[1],
+        portals=[],
+        corner_zones=[],
+        rng=rng,
+        step_m=0.024,
+        standoff_range_m=(0.008, 0.012),
+        max_seams=20,
+    )
+    assert len(seams) >= 4, f"板件接缝识别数量不足: {len(seams)}"
+    # 全部接缝严格落在 5~15mm 精确 BVH 贴面带，且全部满足最小长度过滤（无孤立极短噪点）
+    for s in seams:
+        arc = float(np.sum(np.linalg.norm(np.diff(s.positions, axis=0), axis=1)))
+        assert arc >= 0.18, f"孤立短段未被过滤: len={arc:.3f}m"
+        assert 0.0048 <= s.surface_dist_m <= 0.0155, f"贴面距离超标: {s.surface_dist_m*1000:.2f}mm"
+    assert any(s.is_bilateral_paired for s in seams), "对称腔体未触发左右对称校验配对！"
+
+    # 2. 验证保角随形规整器：强压制侧向 ±25mm 锯齿摆动，同时保留法向 45mm 高度起伏（随板面起伏！）
+    xs = np.linspace(-0.6, 0.6, 51)
+    y_zig = 0.024 * np.sin(np.arange(len(xs)) * 2.1)  # 模拟网格侧向锯齿
+    z_bump = 0.045 * np.exp(-((xs / 0.14) ** 2))      # 模拟地板横向加强筋真实起伏
+    pts_noisy = np.column_stack([xs, y_zig, z_bump])
+    nrms_up = np.tile(np.array([[0.0, 0.0, 1.0]]), (len(xs), 1))
+    reg_p, _ = regularize_conformal_seam(pts_noisy, nrms_up, step_m=0.024)
+    assert float(np.std(reg_p[:, 1])) < float(np.std(y_zig)) * 0.35, "侧向锯齿抖动未能显著拉直！"
+    assert float(np.max(reg_p[:, 2]) - np.min(reg_p[:, 2])) >= 0.032, "板面法向高度起伏被过度削平！"
+
+    # 3. 验证连续微断缝（65mm 间隙）自动合并，且不中断后续合法对合并
+    x1 = np.linspace(-0.80, -0.04, 32)
+    x2 = np.linspace(0.025, 0.80, 32)  # 间距 65mm < 115mm
+    p1 = np.column_stack([x1, np.full_like(x1, -0.635), np.full_like(x1, 0.515)])
+    p2 = np.column_stack([x2, np.full_like(x2, -0.635), np.full_like(x2, 0.515)])
+    n_bis = np.array([0.0, 0.7071, 0.7071])
+    merged = _merge_continuous_seams(
+        [
+            (p1, np.tile(n_bis, (len(p1), 1)), "interior_floor_corner", "panel_corner", 90.0, 0.0),
+            (p2, np.tile(n_bis, (len(p2), 1)), "interior_floor_corner", "panel_corner", 90.0, 0.0),
+        ],
+        sh,
+        None,
+        max_gap_m=0.115,
+    )
+    assert len(merged) == 1, f"同轴 65mm 断缝未能成功合并: len={len(merged)}"
+    assert float(np.sum(np.linalg.norm(np.diff(merged[0][0], axis=0), axis=1))) >= 1.55
