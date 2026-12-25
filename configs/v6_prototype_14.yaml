@@ -1,0 +1,128 @@
+# MP3D-Synth v6.0 多尺度 2× 高密度路径（照顾小型紧凑件）+ GPU Warp 混合架构 14 样本审阅原型配置
+# 构成：2 真实白车身（小车 Yaris + 中大 SUV Hercules）
+#     + 6 全谱系程序化车型各 1（紧凑两厢 / 跑车 / 三厢轿车 / 全尺寸越野 / 7 座 MPV / 全尺寸长货斗皮卡）
+#     + 3 不同尺寸（小/中/大）工业多腔体
+#     + 3 不同尺寸（小/中/大）奇异拓扑
+
+dataset_name: "mp3d_v6_prototype_14"
+output_dir: "datasets/mp3d_v6_prototype_14"
+base_seed: 202660
+workers: 6
+
+traj_dt_s: 0.035
+sdf_grid_resolution: 84
+max_interior_j123_span_rad: 0.80
+real_robot_ratio: 0.75
+enable_micro_details: true
+detail_strength: 1.0
+max_retries_per_scene: 8
+
+backend:
+  mode: "auto"
+  warp_cache_dir: ".cache/warp"
+  max_ik_batch: 2048
+  verify_near_band_m: 0.012
+
+storage:
+  shard_size: 1000
+  mesh_format: "glb"
+  sqlite_index_name: "manifest.sqlite"
+
+path_budget:
+  scale_multiplier: 2.0
+  # 小型紧凑件（L <= 3.15 m 或面积 <= 22 m²）特别照顾，不强行逼至 >200 条！
+  compact_num_range: [160, 200]
+  compact_len_range_m: [42.0, 55.0]
+  medium_num_range: [200, 248]
+  medium_len_range_m: [60.0, 80.0]
+  full_biw_num_range: [212, 276]
+  full_biw_len_range_m: [78.0, 99.0]
+  large_num_range: [236, 304]
+  large_len_range_m: [91.0, 115.0]
+  min_interior_ratio: 0.72
+  max_simple_ratio: 0.14
+  min_half_balance_ratio: 0.24
+  min_segs_per_robot: 2
+  min_len_per_robot_m: 0.25
+  mandatory_panel_seam_cap_ratio: 0.22
+
+explicit_scenes:
+  - scene_id: "scene_00000"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [2, 4]
+    seed: 60001
+  - scene_id: "scene_00001"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [3, 5]
+    seed: 60002
+
+  - scene_id: "scene_00002"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 4]
+    seed: 60003
+  - scene_id: "scene_00003"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [3, 4]
+    seed: 60004
+  - scene_id: "scene_00004"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [3, 5]
+    seed: 60005
+  - scene_id: "scene_00005"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [4, 6]
+    seed: 60006
+  - scene_id: "scene_00006"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [4, 6]
+    seed: 60007
+  - scene_id: "scene_00007"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [5, 6]
+    seed: 60008
+
+  - scene_id: "scene_00008"
+    topology_family: "industrial_csg"
+    topology_subtype: "flanged_pressure_hull"
+    size_tier: "small"
+    num_robots: [2, 3]
+    seed: 60009
+  - scene_id: "scene_00009"
+    topology_family: "industrial_csg"
+    topology_subtype: "fuselage_bulkhead"
+    size_tier: "medium"
+    num_robots: [3, 5]
+    seed: 60010
+  - scene_id: "scene_00010"
+    topology_family: "industrial_csg"
+    topology_subtype: "multi_chamber_vault"
+    size_tier: "large"
+    num_robots: [4, 6]
+    seed: 60011
+
+  - scene_id: "scene_00011"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    size_tier: "small"
+    num_robots: [2, 3]
+    seed: 60012
+  - scene_id: "scene_00012"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    size_tier: "medium"
+    num_robots: [3, 5]
+    seed: 60013
+  - scene_id: "scene_00013"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    size_tier: "large"
+    num_robots: [4, 6]
+    seed: 60014

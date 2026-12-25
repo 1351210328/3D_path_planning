@@ -1,0 +1,53 @@
+# MP3D-Synth v6.0 全量 10,000+ 规模生产配置（8,000 train / 1,000 val / 1,000 test）
+# 存储架构：split/shard_000..shard_007/scene_xxxxx/ + workpiece.glb + SQLite WAL manifest.sqlite（支持断点续跑！）
+
+dataset_name: "mp3d_v6_full_10k"
+output_dir: "datasets/mp3d_v6_full_10k"
+base_seed: 20266000
+workers: 10
+
+traj_dt_s: 0.035
+sdf_grid_resolution: 84
+max_interior_j123_span_rad: 0.80
+real_robot_ratio: 0.75
+enable_micro_details: true
+detail_strength: 1.0
+max_retries_per_scene: 8
+
+splits:
+  train: 8000
+  val: 1000
+  test: 1000
+
+topology_families:
+  automotive_biw: 0.55
+  industrial_csg: 0.25
+  exotic_topology: 0.20
+
+backend:
+  mode: "auto"
+  warp_cache_dir: ".cache/warp"
+  max_ik_batch: 2048
+  verify_near_band_m: 0.012
+
+storage:
+  shard_size: 1000
+  mesh_format: "glb"
+  sqlite_index_name: "manifest.sqlite"
+
+path_budget:
+  scale_multiplier: 2.0
+  compact_num_range: [160, 200]
+  compact_len_range_m: [42.0, 55.0]
+  medium_num_range: [200, 248]
+  medium_len_range_m: [60.0, 80.0]
+  full_biw_num_range: [212, 276]
+  full_biw_len_range_m: [78.0, 99.0]
+  large_num_range: [236, 304]
+  large_len_range_m: [91.0, 115.0]
+  min_interior_ratio: 0.72
+  max_simple_ratio: 0.14
+  min_half_balance_ratio: 0.24
+  min_segs_per_robot: 2
+  min_len_per_robot_m: 0.25
+  mandatory_panel_seam_cap_ratio: 0.22

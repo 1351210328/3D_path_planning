@@ -28,6 +28,7 @@ process_files/
 *.pkl
 *.pickle
 *.parquet
+*.sqlite*
 *.png
 *.jpg
 *.jpeg
