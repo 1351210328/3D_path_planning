@@ -101,10 +101,18 @@ def test_v5_vs_v4_ablation_sharp_edges_and_detail_spectrum() -> None:
 
 
 @pytest.mark.parametrize(
-    "subtype", ["sports_coupe_biw", "sedan_biw", "suv_biw", "van_frame", "hatchback_biw"]
+    "subtype",
+    [
+        "compact_hatch_biw",
+        "sports_coupe_biw",
+        "sedan_biw",
+        "fullsize_offroad_suv_biw",
+        "mpv_7seat_biw",
+        "fullsize_pickup_biw",
+    ],
 )
 def test_v5_all_automotive_subtypes_realistic_openings_and_crease_graph(subtype: str) -> None:
-    """验证全部 5 款程序化白车身均具备真实开放机舱（无邮票小方洞）、丰富微细节且兼容曲率感知折痕图。"""
+    """验证全部 6 款真实尺寸梯度程序化白车身（含全尺寸敞开长货斗皮卡与 7 座 MPV）均具合理比例与高密折痕图。"""
     rng = np.random.default_rng(6001 + sum(ord(c) for c in subtype))
     guide = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype=subtype)
     parts, mesh, hulls, portals, corners, _ = generate_automotive_shell(
@@ -113,11 +121,12 @@ def test_v5_all_automotive_subtypes_realistic_openings_and_crease_graph(subtype:
     assert parts is None
     assert len(mesh.faces) >= 18000
     assert len(hulls) >= 8 and len(corners) >= 10
-    # 确认采用真实开放式前机舱（width/height 真实合理，彻底杜绝假小方洞！）
     eng_portals = [p for p in portals if p.name == "engine_bay_open"]
     assert len(eng_portals) == 1
     assert eng_portals[0].height >= 0.65, f"{subtype} 前机舱宽度过窄像假方洞: {eng_portals[0].height}"
-    # 验证曲率感知 CreaseSeamGraph 能在光滑 C2 倒角车身上稳定提取高密度结构折痕骨架！
+    if subtype == "fullsize_pickup_biw":
+        bed_p = [p for p in portals if p.name == "pickup_bed_open"]
+        assert len(bed_p) == 1 and bed_p[0].width >= 1.45 and bed_p[0].height >= 1.35, "全尺寸皮卡货斗未敞开成真实大尺寸！"
     sh = SurfaceQueryHelper(mesh, num_samples=12000, seed=19)
     cg = CreaseSeamGraph(
         mesh=mesh,
@@ -256,7 +265,7 @@ def test_v5_end_to_end_procedural_biw_zero_trust_bvh(tmp_path: Path) -> None:
     ver = verify_scene_from_disk(tmp_path / "train" / cfg.scene_id, collision_mode="bvh")
     assert ver.passed, f"v5.2 零信任终检未通过: {ver.failure_reasons}"
     assert ver.workpiece_collisions == 0 and ver.self_collisions == 0
-    assert meta.schema_version == "5.2"
+    assert meta.schema_version == "5.3"
     assert 5.0 <= meta.avg_path_surface_dist_mm <= 15.5
     assert meta.num_mfg_features >= 16
     assert meta.num_mandatory_concave_paths >= 3
@@ -330,3 +339,47 @@ def test_v5_2_panel_seam_conformal_merge_and_symmetry() -> None:
     )
     assert len(merged) == 1, f"同轴 65mm 断缝未能成功合并: len={len(merged)}"
     assert float(np.sum(np.linalg.norm(np.diff(merged[0][0], axis=0), axis=1))) >= 1.55
+
+
+def test_v5_3_multiscale_sizes_front_rear_6arms_and_overlap() -> None:
+    """验证 v5.3 尺寸梯度拉开（3.7m 小车 -> 5.6m 皮卡 / 2.6m~5.4m 工业件）、2-6 臂自适应、前后站位与同侧重合工作区。"""
+    from mp3d_dataset.robot.layout import compute_adaptive_robot_count, generate_robot_layout
+
+    rng = np.random.default_rng(202653)
+    # 1. 验证 6 款程序化车型呈现真实严格递增的尺寸梯度
+    g_hatch = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype="compact_hatch_biw")
+    g_sedan = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype="sedan_biw")
+    g_mpv = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype="mpv_7seat_biw")
+    g_pickup = sample_guide_workspace("automotive_biw", "hard", rng, forced_subtype="fullsize_pickup_biw")
+    assert 2.0 * g_hatch.half_extents[0] < 4.15
+    assert 2.0 * g_sedan.half_extents[0] > 2.0 * g_hatch.half_extents[0] + 0.45
+    assert 2.0 * g_mpv.half_extents[0] >= 5.05
+    assert 2.0 * g_pickup.half_extents[0] >= 5.30
+
+    # 2. 验证小/中/大工业件尺寸跨度与自适应不拥挤臂数（2~6 台）
+    g_s = sample_guide_workspace("industrial_csg", "hard", rng, size_tier="small")
+    g_l = sample_guide_workspace("industrial_csg", "hard", rng, size_tier="large")
+    assert 2.0 * g_s.half_extents[0] <= 3.05 and 2.0 * g_l.half_extents[0] >= 4.75
+    cnts_s = [compute_adaptive_robot_count(g_s.half_extents, (2, 6), rng) for _ in range(30)]
+    cnts_l = [compute_adaptive_robot_count(g_l.half_extents, (2, 6), rng) for _ in range(30)]
+    assert max(cnts_s) <= 4 and min(cnts_l) >= 4 and max(cnts_l) == 6
+
+    # 3. 验证大型 5.5m 车布置 6 台机械臂：出现前后站位、任意落地臂间距 >= 1.55m、同侧机械臂必有重合工作区！
+    seen_front_or_rear = False
+    for k in range(12):
+        r_k = np.random.default_rng(7100 + k)
+        _, robots = generate_robot_layout(6, g_pickup.half_extents, g_pickup.center_z, "automotive_biw", r_k)
+        assert len(robots) == 6
+        for r in robots:
+            if r.mount_type == "floor" and abs(r.base_position[0]) > g_pickup.half_extents[0] + 0.50:
+                seen_front_or_rear = True
+        for i in range(6):
+            for j in range(i + 1, 6):
+                bi = np.asarray(robots[i].base_position)
+                bj = np.asarray(robots[j].base_position)
+                assert float(np.linalg.norm(bi - bj)) >= 1.50
+                if robots[i].mount_type == "floor" and robots[j].mount_type == "floor":
+                    if abs(bi[1]) > g_pickup.half_extents[1] + 0.5 and abs(bj[1]) > g_pickup.half_extents[1] + 0.5 and bi[1] * bj[1] > 0:
+                        dxy = float(np.hypot(bi[0] - bj[0], bi[1] - bj[1]))
+                        assert (robots[i].approx_reach + robots[j].approx_reach) - dxy >= 1.50
+    assert seen_front_or_rear, "多轮大型 6 臂布局均未启用车头/车尾前后端站位！"

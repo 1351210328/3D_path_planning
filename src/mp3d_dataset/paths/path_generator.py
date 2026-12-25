@@ -94,8 +94,24 @@ def compute_v41_path_budget(
         tgt_len = float(n_l4 * 1.35 + n_l3 * 0.65 + n_l2 * 0.30 + n_l1 * 0.12)
         return sum(quotas.values()), tgt_len, quotas
 
+    is_large_body = (approx_area >= 42.0) or (len_x >= 4.85)
+    is_compact_body = (approx_area <= 22.0) or (len_x <= 3.15)
     is_full_biw = (approx_area >= 31.0) or (len_x >= 4.0)
-    if is_full_biw:
+    if is_large_body:
+        # 大型加长车型/工业舱（5.0~5.8m，如 7座MPV / 全尺寸越野 / 全尺寸皮卡 / 大型长舱）
+        base_lo, base_hi = max(lo, 118), min(max(lo, hi), 152)
+        target_n = base_lo if base_hi <= base_lo else int(rng.integers(base_lo, base_hi + 1))
+        target_total_len = float(rng.uniform(45.5, 57.5))
+        l4_frac = float(rng.uniform(0.100, 0.125))
+        l3_frac = float(rng.uniform(0.155, 0.185))
+    elif is_compact_body:
+        # 紧凑小型件（2.5~3.1m，如小型工业舱/奇异体）
+        base_lo, base_hi = max(lo, 100), min(max(lo, hi), 116)
+        target_n = base_lo if base_hi <= base_lo else int(rng.integers(base_lo, base_hi + 1))
+        target_total_len = float(rng.uniform(22.5, 30.0))
+        l4_frac = float(rng.uniform(0.068, 0.092))
+        l3_frac = float(rng.uniform(0.140, 0.168))
+    elif is_full_biw:
         base_lo, base_hi = max(lo, 106), min(max(lo, hi), 138)
         target_n = base_lo if base_hi <= base_lo else int(rng.integers(base_lo, base_hi + 1))
         target_total_len = float(rng.uniform(39.0, 49.5))

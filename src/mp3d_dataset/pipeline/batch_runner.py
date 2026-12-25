@@ -71,6 +71,7 @@ def build_task_list(cfg_dict: Dict[str, Any]) -> List[SceneBuildConfig]:
                     difficulty=str(item.get("difficulty", "hard")),
                     topology_family=fam_name,
                     topology_subtype=subtype_name,
+                    size_tier=(str(item["size_tier"]) if item.get("size_tier") else None),
                     num_robots_range=(int(nr[0]), int(nr[1])),
                     num_paths_range=(int(np_rng[0]), int(np_rng[1])),
                     handoff_ratio_range=(float(dc["handoff_path_ratio"][0]), float(dc["handoff_path_ratio"][1])),

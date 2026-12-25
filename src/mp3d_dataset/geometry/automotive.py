@@ -232,8 +232,20 @@ def _eval_automotive_profile_z(
         z_mid = (1.0 - w_f) * z_cabin + w_f * z_front_line
         return (1.0 - w_r) * z_mid + w_r * z_deck_line
 
-    # SUV / Van / Hatchback（两厢饱满轮廓，车顶延伸至后 D 柱与尾门，零后部突起！）
-    z_tail_end = z_roof - (0.20 if subtype == "hatchback_biw" else 0.11)
+    if subtype == "fullsize_pickup_biw":
+        # 全尺寸双排皮卡：高大双排驾驶室竖直后窗壁直接阶梯跌落至齐平腰线的全长敞开货斗（真实工程皮卡轮廓！）
+        z_bed_rail = z_belt + 0.04
+        rw_dx = max(0.10, x_roof_r - x_trunk)
+        z_rw_line = z_roof - (z_roof - z_bed_rail) * ((x_roof_r - X) / rw_dx)
+        z_cabin = smin_c2(np.full_like(X, z_roof), z_ws_line, k=0.12)
+        z_cabin = smin_c2(z_cabin, z_rw_line, k=0.075)
+        w_f = smoothstep_c2(X, x_firewall - 0.06, x_firewall + 0.12)
+        w_r = smoothstep_c2(-X, -x_trunk - 0.05, -x_trunk + 0.08)
+        z_mid = (1.0 - w_f) * z_cabin + w_f * z_front_line
+        return (1.0 - w_r) * z_mid + w_r * z_bed_rail
+
+    # SUV / 7座MPV / Van / 紧凑两厢（两厢饱满轮廓，车顶延伸至后 D 柱与尾门！）
+    z_tail_end = z_roof - (0.22 if subtype in ("compact_hatch_biw", "hatchback_biw") else 0.10)
     rear_dx = max(0.16, x_roof_r - (-hx))
     z_rear_line = z_roof - (z_roof - z_tail_end) * np.clip((x_roof_r - X) / rear_dx, 0.0, 1.2)
     z_cabin = smin_c2(np.full_like(X, z_roof), z_ws_line, k=0.12)
@@ -249,7 +261,7 @@ def generate_automotive_shell(
     detail_strength: float = 1.0,
 ) -> Tuple[Optional[List[m3d.Manifold]], trimesh.Trimesh, List[Tuple[np.ndarray, np.ndarray]], List[PortalSpec], List[InteriorCornerZone], Tuple[float, float]]:
     """
-    生成 v5 一体化 C2 冲压工艺微细节类汽车白车身主壳体、轻量结构凸包、孔洞清单与结构化内折角清单。
+    生成 v5.3 一体化 C2 冲压工艺微细节类汽车白车身主壳体（覆盖 6 款真实尺寸梯度车型）。
 
     返回：(manifold_parts_or_None, visual_mesh, exact_hulls, portals, corner_zones, (max_opening_m, open_area_ratio))
     """
@@ -265,8 +277,12 @@ def generate_automotive_shell(
     z_hood = z_floor + body_h * float(rng.uniform(0.49, 0.55))
 
     subtype = guide.topology_subtype
+    is_pickup = subtype == "fullsize_pickup_biw"
+    is_mpv_or_van = subtype in ("mpv_7seat_biw", "van_frame")
+    is_offroad = subtype in ("fullsize_offroad_suv_biw", "suv_biw")
+
     if subtype == "sports_coupe_biw":
-        # 低矮宽体快背跑车（比例修长协调：~31% 开放式前机舱 + 流线快背大温室，无畸长后翻斗！）
+        # 低矮宽体快背跑车（~31% 开放式前机舱 + 流线快背大温室）
         x_firewall = hx * 0.36
         x_roof_f = hx * 0.12
         x_roof_r = -hx * 0.40
@@ -281,24 +297,32 @@ def generate_automotive_shell(
         x_trunk = -hx * 0.62
         roof_y_ratio = 0.81
         has_step_trunk = True
-    elif subtype == "suv_biw":
-        # 全尺寸两厢 SUV（对标真实 NIO Hercules 比例：~27% 开放式前机舱 + 全长两厢温室与后尾门框）
+    elif is_pickup:
+        # 全尺寸双排长货斗皮卡（~25% 前机舱 + ~41% 高大双排驾驶室 + ~34% 真实完全敞开式长货斗！）
+        x_firewall = hx * 0.50
+        x_roof_f = hx * 0.32
+        x_roof_r = -hx * 0.24
+        x_trunk = -hx * 0.32
+        roof_y_ratio = 0.86
+        has_step_trunk = True
+    elif is_offroad:
+        # 大型硬派全尺寸越野 SUV（方正高大长车身 + 三排大窗温室 + 高大尾门）
         x_firewall = hx * 0.46
-        x_roof_f = hx * 0.24
-        x_roof_r = -hx * 0.84
+        x_roof_f = hx * 0.26
+        x_roof_r = -hx * 0.86
         x_trunk = -hx * 0.96
-        roof_y_ratio = 0.85
+        roof_y_ratio = 0.87
         has_step_trunk = False
-    elif subtype == "van_frame":
-        # 紧凑车头 MPV / 厢式货车（~20% 短斜鼻机舱 + 三窗长厢体 + 双门中柱尾框）
-        x_firewall = hx * 0.60
+    elif is_mpv_or_van:
+        # 7 座大型商务 MPV / 厢式车（短斜鼻车头 + 超长三排高顶大侧门舱体 + 宽尾门）
+        x_firewall = hx * 0.62
         x_roof_f = hx * 0.44
         x_roof_r = -hx * 0.88
         x_trunk = -hx * 0.97
-        roof_y_ratio = 0.88
+        roof_y_ratio = 0.89
         has_step_trunk = False
-    else:  # hatchback_biw
-        x_firewall = hx * 0.45
+    else:  # compact_hatch_biw / hatchback_biw
+        x_firewall = hx * 0.46
         x_roof_f = hx * 0.24
         x_roof_r = -hx * 0.72
         x_trunk = -hx * 0.94
@@ -316,8 +340,8 @@ def generate_automotive_shell(
     sculptor = C2VoxelSculptor(
         bbox_min=np.array([-hx - pad, -hy - pad, 0.0]),
         bbox_max=np.array([hx + pad, hy + pad, z_roof + pad]),
-        voxel_size=0.035,
-        max_voxels=540_000,
+        voxel_size=(0.038 if 2.0 * hx >= 4.9 else 0.035),
+        max_voxels=(680_000 if 2.0 * hx >= 4.9 else 540_000),
     )
 
     # 1.1 一体化流线车身主壳体（自带平滑 Tumblehome 侧围收腰 + 流线顶盖/前机舱轮廓 + 均匀厚壁掏空）
@@ -613,17 +637,18 @@ def generate_automotive_shell(
         cx_fd = float(cabin_x1 - 0.5 * w_fd - 0.04)
         cx_rd = float(cx_fd - 0.5 * w_fd - pillar_gap - 0.5 * w_qtr)
         side_holes_spec = [("rear_quarter", cx_rd, w_qtr, h_door * 0.76, z_door_mid - 0.04), ("front_door", cx_fd, w_fd, h_door, z_door_mid)]
-    elif subtype == "van_frame":
-        w_win = float(np.clip((cabin_span - 2.0 * pillar_gap - 0.08) / 3.0, 0.54, 0.72))
+    elif is_mpv_or_van or is_offroad:
+        # 7座MPV / 大型硬派越野：长车身采用真实三排侧门/侧窗布局！
+        w_win = float(np.clip((cabin_span - 2.0 * pillar_gap - 0.08) / 3.0, 0.58, 0.86))
         cx_mid = 0.5 * (cabin_x0 + cabin_x1)
         step_x = w_win + pillar_gap
         side_holes_spec = [
-            ("rear_window", cx_mid - step_x, w_win, h_door, z_door_mid),
+            ("rear_window", cx_mid - step_x, w_win, h_door * (0.86 if is_offroad else 1.0), z_door_mid),
             ("mid_door", cx_mid, w_win, h_door, z_door_mid),
             ("front_door", cx_mid + step_x, w_win, h_door, z_door_mid),
         ]
     else:
-        w_each = float(np.clip((cabin_span - pillar_gap - 0.08) * 0.5, 0.60, 0.76))
+        w_each = float(np.clip((cabin_span - pillar_gap - 0.08) * 0.5, 0.56, 0.84))
         cx_fd = float(x_b_pillar + 0.5 * pillar_gap + 0.5 * w_each)
         cx_rd = float(x_b_pillar - 0.5 * pillar_gap - 0.5 * w_each)
         side_holes_spec = [("rear_door", cx_rd, w_each, h_door, z_door_mid), ("front_door", cx_fd, w_each, h_door, z_door_mid)]
@@ -750,33 +775,58 @@ def generate_automotive_shell(
         )
         pid += 1
 
-        # 紧凑三厢开放式后备箱口（由左右后翼子板、后衣帽架横梁与后围下裙围合，完全还原白车身！）
-        trk_x0 = -hx + 0.11
-        trk_x1 = x_trunk - 0.07
+        # 紧凑三厢开放式后备箱 / 全尺寸皮卡 100% 敞开式长货斗（绝无假封顶小方洞！）
+        trk_x0 = -hx + (0.09 if is_pickup else 0.11)
+        trk_x1 = x_trunk - (0.06 if is_pickup else 0.07)
         if trk_x1 - trk_x0 >= 0.32:
             trk_cx = 0.5 * (trk_x0 + trk_x1)
             trk_len = trk_x1 - trk_x0
-            trk_w = max(0.72, 2.0 * (hy - 0.24))
+            # 皮卡货斗左右仅保留真实厚度的立体货箱围板，上方 100% 宽敞敞开！
+            trk_w = max(0.72, 2.0 * (hy - (0.14 if is_pickup else 0.24)))
+            z_bed_top = (z_belt + 0.04) if is_pickup else z_belt
             sculptor.subtract_rrect_tunnel(
-                center=np.array([trk_cx, 0.0, z_belt]),
+                center=np.array([trk_cx, 0.0, z_bed_top + 0.04]),
                 u_axis=np.array([1.0, 0.0, 0.0]),
                 v_axis=np.array([0.0, 1.0, 0.0]),
                 n_axis=np.array([0.0, 0.0, 1.0]),
-                half_u=0.5 * trk_len, half_v=0.5 * trk_w, r_corner=0.085,
-                depth_pos=0.20, depth_neg=max(0.20, z_belt - z_floor - wt - 0.14), k_smooth=0.024,
+                half_u=0.5 * trk_len, half_v=0.5 * trk_w, r_corner=(0.060 if is_pickup else 0.085),
+                depth_pos=0.28, depth_neg=max(0.24, z_bed_top - z_floor - wt - (0.06 if is_pickup else 0.14)), k_smooth=0.022,
             )
             portals.append(
                 PortalSpec(
-                    portal_id=pid, name="rear_trunk_open", shape="rect",
-                    center=[float(trk_cx), 0.0, float(z_belt)],
+                    portal_id=pid, name=("pickup_bed_open" if is_pickup else "rear_trunk_open"), shape="rect",
+                    center=[float(trk_cx), 0.0, float(z_bed_top)],
                     entry_normal=[0.0, 0.0, 1.0], tangent_u=[1.0, 0.0, 0.0], tangent_v=[0.0, 1.0, 0.0],
                     width=float(trk_len), height=float(trk_w), wall_thickness=wt,
-                    cavity_depth=float(max(0.28, z_belt - z_floor - wt)),
-                    cavity_bbox_min=[float(-hx + wt), float(-hy + wt + 0.14), float(z_floor + wt)],
-                    cavity_bbox_max=[float(x_trunk - wt), float(hy - wt - 0.14), float(z_belt - 0.04)],
+                    cavity_depth=float(max(0.32, z_bed_top - z_floor - wt)),
+                    cavity_bbox_min=[float(-hx + wt), float(-hy + wt + 0.10), float(z_floor + wt)],
+                    cavity_bbox_max=[float(x_trunk - wt), float(hy - wt - 0.10), float(z_bed_top - 0.02)],
                 )
             )
             pid += 1
+            if is_pickup:
+                # 皮卡尾部放低敞开式后尾门开口（方便车尾机械臂从 -X 方向直探货斗加工底板与轮罩内角！）
+                tg_p_h = max(0.36, (z_bed_top - z_floor - wt) * 0.72)
+                tg_p_cz = z_floor + wt + 0.10 + 0.5 * tg_p_h
+                tg_p_w = max(0.86, trk_w - 0.10)
+                sculptor.subtract_rrect_tunnel(
+                    center=np.array([-hx + 0.04, 0.0, tg_p_cz]),
+                    u_axis=np.array([0.0, 1.0, 0.0]), v_axis=np.array([0.0, 0.0, 1.0]), n_axis=np.array([-1.0, 0.0, 0.0]),
+                    half_u=0.5 * tg_p_w, half_v=0.5 * tg_p_h, r_corner=0.055,
+                    depth_pos=0.18, depth_neg=0.22, k_smooth=0.020,
+                )
+                portals.append(
+                    PortalSpec(
+                        portal_id=pid, name="pickup_rear_tailgate", shape="rect",
+                        center=[float(-hx + 0.5 * wt), 0.0, float(tg_p_cz)],
+                        entry_normal=[-1.0, 0.0, 0.0], tangent_u=[0.0, 1.0, 0.0], tangent_v=[0.0, 0.0, 1.0],
+                        width=float(tg_p_w), height=float(tg_p_h), wall_thickness=wt,
+                        cavity_depth=float(trk_len * 0.85),
+                        cavity_bbox_min=[float(-hx + wt), float(-hy + wt + 0.10), float(z_floor + wt)],
+                        cavity_bbox_max=[float(x_trunk - wt), float(hy - wt - 0.10), float(z_bed_top - 0.02)],
+                    )
+                )
+                pid += 1
     elif subtype == "sports_coupe_biw":
         # 溜背跑车斜掀背大后窗框（顺着快背弧线优雅贯通车尾！）
         z_tail_end = z_belt + 0.10
@@ -1015,7 +1065,7 @@ def generate_automotive_shell(
 
     # F1-1: 全部车门/天窗/尾门洞口外缘圆润包边突起 + 两端收尾光滑内凹过渡！
     for p in portals:
-        if p.name in ("engine_bay_open", "rear_trunk_open", "windshield_front"):
+        if p.name in ("engine_bay_open", "rear_trunk_open", "pickup_bed_open", "windshield_front"):
             continue
         pc = np.asarray(p.center, dtype=np.float64)
         pu = np.asarray(p.tangent_u, dtype=np.float64)

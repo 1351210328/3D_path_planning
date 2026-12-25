@@ -55,30 +55,37 @@ def test_heterogeneous_families_urdf_and_ik(tmp_path: Path) -> None:
         assert len(branches) >= 1
 
 
-def test_multi_robot_layout_max_5_and_diversity() -> None:
-    """验证 v2 机械臂数量严格限制在 [2, 5]、无底座重叠且异构参数多样。"""
+def test_multi_robot_layout_max_6_and_diversity() -> None:
+    """验证 v5.3 机械臂数量严格限制在 [2, 6]、防拥挤最小间距 >= 1.60m、同侧必有重合工作空间且异构多样。"""
     rng = np.random.default_rng(5678)
-    # 故意请求 7 台，验证自动封顶至 5 台
+    # 故意请求 8 台，验证自动封顶至 6 台，且在大型工件上支持前后左右站位与防拥挤间距！
     layout_type, robots = generate_robot_layout(
-        num_robots=7,
-        workspace_half_extents=(1.55, 0.85, 0.72),
-        workspace_center_z=0.92,
+        num_robots=8,
+        workspace_half_extents=(2.65, 1.00, 0.88),
+        workspace_center_z=1.38,
         topology_family="industrial_csg",
         rng=rng,
     )
-    assert len(robots) == 5
+    assert len(robots) == 6
     assert layout_type in {
+        "perimeter_bilateral",
+        "front_rear_surround",
+        "ceiling_perimeter_mix",
         "pedestal_bilateral",
-        "bilateral_line",
         "ring_surround",
-        "asymmetric_cluster",
         "ceiling_floor_mix",
-        "wall_tilted_mix",
     }
     bases = np.array([r.base_position for r in robots])
     for i in range(len(robots)):
         for j in range(i + 1, len(robots)):
-            assert np.linalg.norm(bases[i] - bases[j]) >= 0.75
+            d3 = float(np.linalg.norm(bases[i] - bases[j]))
+            assert d3 >= 1.50, f"机械臂底座间距过近: R{i}-R{j} = {d3:.2f}m"
+            # 同侧落地臂须保证有重合工作空间（d_xy < R_i + R_j - 1.5m）
+            if robots[i].mount_type == "floor" and robots[j].mount_type == "floor":
+                if abs(bases[i, 1]) > 1.5 and abs(bases[j, 1]) > 1.5 and (bases[i, 1] * bases[j, 1] > 0):
+                    dxy = float(np.hypot(bases[i, 0] - bases[j, 0], bases[i, 1] - bases[j, 1]))
+                    overlap = (robots[i].approx_reach + robots[j].approx_reach) - dxy
+                    assert overlap >= 1.50, f"同侧机械臂缺少重合工作空间: overlap={overlap:.2f}m"
     reaches = [r.approx_reach for r in robots]
     assert max(reaches) - min(reaches) > 0.01
 

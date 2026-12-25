@@ -246,8 +246,8 @@ def generate_industrial_shell(
     sculptor = C2VoxelSculptor(
         bbox_min=np.array([-hx - 0.14, -hy * 1.12 - collar_pad, 0.0]),
         bbox_max=np.array([hx + 0.14, hy * 1.12 + collar_pad, z_top + 0.14]),
-        voxel_size=0.037,
-        max_voxels=480_000,
+        voxel_size=(0.040 if 2.0 * hx >= 4.6 else 0.036),
+        max_voxels=(660_000 if 2.0 * hx >= 4.6 else 500_000),
     )
 
     portals: List[PortalSpec] = []
@@ -295,7 +295,12 @@ def generate_industrial_shell(
                 half_u=hx, half_v=0.5 * sl_len + 0.02, half_n=0.5 * wt, r_edge=0.020, k_smooth=0.036,
             )
 
-        n_bays = int(rng.choice([2, 3, 4], p=[0.25, 0.45, 0.30]))
+        if 2.0 * hx < 3.1:
+            n_bays = 2
+        elif 2.0 * hx >= 4.6:
+            n_bays = int(rng.choice([3, 4], p=[0.40, 0.60]))
+        else:
+            n_bays = int(rng.choice([2, 3, 4], p=[0.25, 0.45, 0.30]))
         bay_xs = np.linspace(-hx, hx, n_bays + 1)
 
         # 端板与内部隔框（先实心 C2 熔接，后精准凿通真圆轻量化穿孔！）
@@ -374,7 +379,12 @@ def generate_industrial_shell(
         _add_industrial_interior_corners(corners, hx, hy, z_bot, z_top, wt, bay_xs, hy_top=hy_top)
 
     elif subtype == "multi_chamber_vault":
-        n_bays = int(rng.choice([2, 3, 4], p=[0.35, 0.40, 0.25]))
+        if 2.0 * hx < 3.1:
+            n_bays = 2
+        elif 2.0 * hx >= 4.6:
+            n_bays = int(rng.choice([3, 4], p=[0.35, 0.65]))
+        else:
+            n_bays = int(rng.choice([2, 3, 4], p=[0.35, 0.40, 0.25]))
         bay_xs = np.linspace(-hx, hx, n_bays + 1)
         wall_gap_v = float(rng.choice([0.12, 0.16, 0.22, 0.28, 0.34]))
 

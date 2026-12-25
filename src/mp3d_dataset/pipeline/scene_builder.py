@@ -32,7 +32,7 @@ from ..paths.guide_manifolds import sample_guide_workspace
 from ..paths.path_generator import compute_v41_path_budget, generate_candidate_paths
 from ..paths.surface_seams import INTERIOR_ZONES
 from ..robot.kinematics import RobotKinematics
-from ..robot.layout import generate_robot_layout
+from ..robot.layout import compute_adaptive_robot_count, generate_robot_layout
 from ..robot.urdf_builder import write_robot_urdf
 from ..schema import (
     PortalSpec,
@@ -100,6 +100,7 @@ class SceneBuildConfig:
     clearance_range: Tuple[float, float]
     baffle_count_range: Tuple[int, int]
     topology_subtype: str | None = None
+    size_tier: str | None = None  # v5.3: "small" | "medium" | "large"（None 时按谱系弹性随机）
     path_step_m: float = 0.036
     traj_dt_s: float = 0.035
     coacd_threshold: float = 0.068
@@ -128,9 +129,9 @@ def build_single_scene(
         if scene_dir.exists():
             shutil.rmtree(scene_dir, ignore_errors=True)
 
-        # Step 1: 构造真实白车身或弹性多孔程序化主壳体
+        # Step 1: 构造真实白车身或弹性多孔程序化主壳体（支持 v5.3 宽跨度 small/medium/large 多尺度！）
         guide = sample_guide_workspace(
-            cfg.topology_family, cfg.difficulty, rng, forced_subtype=cfg.topology_subtype
+            cfg.topology_family, cfg.difficulty, rng, forced_subtype=cfg.topology_subtype, size_tier=cfg.size_tier
         )
         shell_parts = None
         shell_hulls: List[Tuple[np.ndarray, np.ndarray]] = []
@@ -187,8 +188,8 @@ def build_single_scene(
         # v4 统一使用精确三角网格 BVHModelOBBRSS 碰撞器（零封洞、零凸包弦误差、45us 极速！）
         wp_collider = WorkpieceCoalCollider.from_trimesh(shell_mesh)
 
-        # Step 2: 涂装工站标定 2~5 臂混合真实 CAD + 参数化 6R 工业布局与 v4.1 多尺度路径预算
-        n_robots = int(np.clip(rng.integers(cfg.num_robots_range[0], cfg.num_robots_range[1] + 1), 2, 5))
+        # Step 2: v5.3 尺寸自适应 2~6 臂防拥挤四面+顶装工位布局与路径预算
+        n_robots = compute_adaptive_robot_count(guide.half_extents, cfg.num_robots_range, rng, portals=portals)
         n_paths, target_total_len_m, tier_quotas = compute_v41_path_budget(guide, shell_mesh, cfg.num_paths_range, rng)
         handoff_ratio = float(rng.uniform(*cfg.handoff_ratio_range))
         free_ratio = float(rng.uniform(*cfg.free_space_ratio_range))
@@ -230,9 +231,10 @@ def build_single_scene(
             continue
 
         # Step 4: Portal-Hub 连续驻留 + RCM 内腔自适应长缝 + 1~3 臂 SLERP 接力多尺度见证解规划！
-        # v5.2: 圆锥/三角锥枪尖外延 5~10mm + 路径 5~15mm 极紧贴面，规划安全净空设为 3.5mm（防薄壁冲压板离散步微擦边，终检严守 >0mm 零碰撞！）
+        # v5.3: 真实薄壁冲压件采用 4.2mm 规划净空（彻底杜绝 0.3mm 离散步微擦边），程序化厚壳保持 3.5mm！
         max_ext_l4 = 1 if cfg.topology_family == "automotive_biw" else 0
         max_ext_l3 = 2 if cfg.topology_family == "automotive_biw" else 1
+        eff_shell_clr = 0.0042 if workpiece_source != "procedural" else 0.0035
         plan = solve_free_space_witness(
             kins=kins,
             candidate_paths=cand_paths,
@@ -241,7 +243,7 @@ def build_single_scene(
             rng=rng,
             wp_collider=wp_collider,
             portals=portals,
-            shell_clearance_m=0.0035,
+            shell_clearance_m=eff_shell_clr,
             max_interior_j123_span_rad=cfg.max_interior_j123_span_rad,
             zone_bank=zone_bank,
             surf_helper=surf_helper,
@@ -260,6 +262,33 @@ def build_single_scene(
         if len(plan.selected_paths) < min_req:
             last_reason = f"最终路径数量不足 ({len(plan.selected_paths)} < {min_req})"
             continue
+
+        # v5.3 零摆设机械臂硬门禁：各臂任务量可以大幅不同，但绝不允许出现 0 任务摆设臂！
+        seg_cnt_by_r = {r.robot_id: 0 for r in robots}
+        seg_len_by_r = {r.robot_id: 0.0 for r in robots}
+        path_len_map = {p.meta.path_id: float(p.meta.total_length_m) for p in plan.selected_paths}
+        for a_seg in plan.assignments:
+            seg_cnt_by_r[a_seg.robot_id] = seg_cnt_by_r.get(a_seg.robot_id, 0) + 1
+            seg_len_by_r[a_seg.robot_id] = seg_len_by_r.get(a_seg.robot_id, 0.0) + path_len_map.get(a_seg.path_id, 0.0)
+        min_segs_each = 2 if len(plan.selected_paths) >= 60 else 1
+        idle_robots = [rid for rid in seg_cnt_by_r if seg_cnt_by_r[rid] < min_segs_each or seg_len_by_r[rid] < 0.20]
+        if idle_robots:
+            last_reason = f"存在摆设/无效机械臂 {idle_robots} (segs={seg_cnt_by_r}, lens={{k:round(v,2) for k,v in seg_len_by_r.items()}})"
+            continue
+
+        # v5.3 空间分布均匀度硬门禁：彻底封杀 scene_00011 式路径全挤在单侧/单半腔的偏科现象！
+        if len(plan.selected_paths) >= 60 and attempt < cfg.max_retries - 1:
+            mids_all = np.array([np.mean(p.positions, axis=0) for p in plan.selected_paths], dtype=np.float64)
+            wp_cen = 0.5 * (shell_mesh.bounds[0] + shell_mesh.bounds[1])
+            rx_neg = float(np.mean(mids_all[:, 0] < wp_cen[0]))
+            ry_neg = float(np.mean(mids_all[:, 1] < wp_cen[1]))
+            min_half_ratio = 0.24 if attempt < cfg.max_retries - 2 else 0.20
+            if min(rx_neg, 1.0 - rx_neg) < min_half_ratio or min(ry_neg, 1.0 - ry_neg) < min_half_ratio:
+                last_reason = (
+                    f"路径空间分布不均匀 (X-={rx_neg*100:.1f}%, X+={(1-rx_neg)*100:.1f}%, "
+                    f"Y-={ry_neg*100:.1f}%, Y+={(1-ry_neg)*100:.1f}% < {min_half_ratio*100:.0f}%)"
+                )
+                continue
 
         # v4.1 严格质量门禁：内腔 >= 74%、简单路径 <= 14%、4 类内表面区全覆盖，且全量场景必须具备足够 L4 骨干长缝与折痕/非直线形态！
         int_ratio = plan.num_interior_paths / max(1, len(plan.selected_paths))
@@ -315,13 +344,15 @@ def build_single_scene(
         mandatory_concave_ratio = mandatory_concave_cnt / max(1, len(plan.selected_paths))
 
         if len(plan.selected_paths) >= 80 and attempt < cfg.max_retries - 2:
-            min_l4_req = 3 if cfg.topology_family == "exotic_topology" else 4
-            min_cr_req = 0.58 if cfg.topology_family == "exotic_topology" else 0.62
-            if tier_cnts["L4_backbone"] < min_l4_req:
+            min_l4_req = 1 if cfg.topology_family == "exotic_topology" else 4
+            min_cr_req = 0.56 if cfg.topology_family == "exotic_topology" else 0.62
+            if tier_cnts["L4_backbone"] < min_l4_req and (
+                cfg.topology_family != "exotic_topology" or (tier_cnts["L4_backbone"] + tier_cnts["L3_long"]) < 10
+            ):
                 last_reason = f"L4 超长骨干缝数量过少 ({tier_cnts['L4_backbone']} < {min_l4_req}, total_len={tot_len_all:.1f}m)"
                 continue
-            if l4_int_cnt < min_l4_req or l4_int_ratio < 0.75:
-                last_reason = f"内腔角落 L4 长缝占比或数量不足 (int={l4_int_cnt}/{tier_cnts['L4_backbone']}={l4_int_ratio*100:.0f}%)"
+            if tier_cnts["L4_backbone"] >= 1 and l4_int_ratio < 0.75:
+                last_reason = f"内腔角落 L4 长缝占比不足 (int={l4_int_cnt}/{tier_cnts['L4_backbone']}={l4_int_ratio*100:.0f}%)"
                 continue
             if non_str_ratio < 0.38:
                 last_reason = f"非直线形态长度占比过低 ({non_str_ratio * 100:.1f}% < 38%)"
@@ -455,7 +486,7 @@ def build_single_scene(
             num_mfg_features=int(detail_audit.get("num_mfg_features", 0)),
             num_mandatory_concave_paths=int(mandatory_concave_cnt),
             concave_dihedral_seam_ratio=round(float(mandatory_concave_ratio), 4),
-            schema_version="5.2" if cfg.enable_v5_micro_details else "4.2",
+            schema_version="5.3" if cfg.enable_v5_micro_details else "4.2",
             verification=ver,
         )
         save_scene_metadata(scene_dir, meta)

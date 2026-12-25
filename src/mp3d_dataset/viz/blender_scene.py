@@ -28,6 +28,7 @@ ROBOT_COLORS_RGBA = [
     (0.92, 0.72, 0.04, 1.0),  # Robot 2: Fanuc 工业黄
     (0.05, 0.62, 0.46, 1.0),  # Robot 3: 工业翡翠绿
     (0.78, 0.14, 0.32, 1.0),  # Robot 4: Comau 工业红
+    (0.52, 0.24, 0.86, 1.0),  # Robot 5: 工业紫罗兰（支持 6 臂高对比区分）
 ]
 
 # v4 六大语义表面区鲜明配色（让主人一眼验证全表面六区均匀覆盖！）
@@ -760,7 +761,7 @@ def main() -> None:
     _build_animated_robots(payload, proj_root)
     _build_target_paths(payload)
 
-    dist = max(4.1, scene_span * 0.74)
+    dist = max(4.1, scene_span * 0.78)
     t_main = (float(scene_center[0]), float(scene_center[1]), float(max(0.85, wp_center[2] * 0.98)))
     cam_iso1 = _create_camera(
         "Cam_Iso_FrontRight",

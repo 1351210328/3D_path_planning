@@ -64,48 +64,63 @@ def _sample_discrete_tight_portals(
     inner_max = [float(hx - 0.08), float(hy - 0.08), float(cz + hz - 0.08)]
 
     if min_wall_gap_m is None:
-        min_wall_gap_m = float(rng.choice([0.10, 0.14, 0.18, 0.22, 0.28, 0.35]))
+        min_wall_gap_m = float(rng.choice([0.12, 0.16, 0.20, 0.26, 0.32]))
+    len_x = 2.0 * hx
     if target_num_portals is None:
-        target_num_portals = int(rng.choice([2, 3, 4, 5, 6, 7, 8], p=[0.06, 0.14, 0.22, 0.22, 0.16, 0.10, 0.10]))
+        if len_x < 3.15:
+            target_num_portals = int(rng.choice([4, 5], p=[0.55, 0.45]))
+        elif len_x >= 4.55:
+            target_num_portals = int(rng.choice([7, 8, 9], p=[0.35, 0.40, 0.25]))
+        else:
+            target_num_portals = int(rng.choice([5, 6, 7], p=[0.30, 0.45, 0.25]))
 
     diam_base = float(rng.uniform(0.55, 0.60))
-    side_step = diam_base + min_wall_gap_m + float(rng.uniform(0.01, 0.05))
-    max_per_side = max(1, min(3, int(np.floor((2.0 * hx * 0.80 - diam_base) / max(0.35, side_step))) + 1))
+    side_step = diam_base + min_wall_gap_m + float(rng.uniform(0.02, 0.06))
+    max_per_side = max(1, min(4 if len_x >= 4.55 else 3, int(np.floor((len_x * 0.82 - diam_base) / max(0.35, side_step))) + 1))
 
     side_xs: List[float] = []
     if max_per_side == 1:
-        side_xs = [float(rng.uniform(-0.20, 0.20) * hx)]
+        side_xs = [float(rng.uniform(-0.18, 0.18) * hx)]
     elif max_per_side == 2:
         half_span = min(hx * 0.62, max(0.5 * side_step, float(rng.uniform(0.50, 0.68)) * side_step))
         side_xs = [-half_span, half_span]
-    else:
-        span_step = min(hx * 0.56, side_step)
+    elif max_per_side == 3:
+        span_step = min(hx * 0.58, side_step)
         side_xs = [-span_step, 0.0, span_step]
+    else:
+        side_xs = np.linspace(-hx * 0.68, hx * 0.68, 4).tolist()
 
-    pair_x = side_xs[0]
+    # v5.3: 保障前后半腔与左右两侧均有成对孔洞（从几何源头杜绝仅单侧或单半腔开孔导致路径不均匀！）
     must_have = [
-        ("exotic_left_0", [pair_x, -hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ("exotic_right_0", [side_xs[-1], hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ("exotic_left_0", [side_xs[0], -hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ("exotic_right_0", [side_xs[0], hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
     ]
+    if len(side_xs) >= 2:
+        must_have.extend([
+            ("exotic_left_last", [side_xs[-1], -hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ("exotic_right_last", [side_xs[-1], hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ])
+
     extra_pool = []
-    for idx_x, x_val in enumerate(side_xs):
-        if idx_x != 0:
-            extra_pool.append(
-                (f"exotic_left_{idx_x}", [x_val, -hy * 0.94, cz + float(rng.uniform(-0.05, 0.05))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
-            )
-        if idx_x != len(side_xs) - 1:
-            extra_pool.append(
-                (f"exotic_right_{idx_x}", [x_val, hy * 0.94, cz + float(rng.uniform(-0.05, 0.05))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
-            )
-    extra_pool.extend(
-        [
-            ("exotic_front_portal", [hx * 0.94, float(rng.uniform(-0.12, 0.12)), cz + float(rng.uniform(-0.04, 0.05))], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-            ("exotic_rear_portal", [-hx * 0.94, float(rng.uniform(-0.12, 0.12)), cz + float(rng.uniform(-0.04, 0.05))], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-            ("exotic_top_portal", [float(rng.uniform(-0.22, 0.22)), float(rng.uniform(-0.10, 0.10)), cz + hz * 0.94], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-        ]
+    # 优先补足前后端孔（便于前后站位机械臂从 +X/-X 端面直穿入腔！）
+    end_portals = [
+        ("exotic_front_portal", [hx * 0.94, float(rng.uniform(-0.10, 0.10)), cz + float(rng.uniform(-0.04, 0.04))], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ("exotic_rear_portal", [-hx * 0.94, float(rng.uniform(-0.10, 0.10)), cz + float(rng.uniform(-0.04, 0.04))], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+    ]
+    rng.shuffle(end_portals)
+    for idx_x in range(1, max(1, len(side_xs) - 1)):
+        x_val = side_xs[idx_x]
+        extra_pool.append(
+            (f"exotic_left_{idx_x}", [x_val, -hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        )
+        extra_pool.append(
+            (f"exotic_right_{idx_x}", [x_val, hy * 0.94, cz + float(rng.uniform(-0.04, 0.04))], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        )
+    extra_pool.append(
+        ("exotic_top_portal", [float(rng.uniform(-0.20, 0.20)), float(rng.uniform(-0.08, 0.08)), cz + hz * 0.94], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
     )
     rng.shuffle(extra_pool)
-    chosen_raw = must_have + extra_pool
+    chosen_raw = must_have + end_portals + extra_pool
 
     portals: List[PortalSpec] = []
     for name, center, n, tu, tv in chosen_raw:

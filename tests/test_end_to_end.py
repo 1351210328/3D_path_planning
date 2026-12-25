@@ -53,14 +53,14 @@ def test_end_to_end_v3_build_and_zero_trust_verify(tmp_path: Path, family: str) 
     assert ver.path_coverage_ratio >= 0.9999
     assert ver.min_workpiece_clearance_m > 0.0
 
-    # v4.1 核心质量红线验证（含结构折痕与多尺度非直线形态）
-    assert meta.num_robots <= 5
+    # v5.3 核心质量红线验证（含结构折痕、2~6 臂自适应、零摆设与 5-15mm 极紧贴面）
+    assert meta.num_robots <= 6
     assert meta.num_portals >= 2
     assert meta.num_interior_paths >= int(meta.num_paths * 0.70)
     assert 5.0 <= meta.avg_path_surface_dist_mm <= 15.5, f"贴面距离偏离 5-15mm: {meta.avg_path_surface_dist_mm:.2f}mm"
     assert meta.crease_seam_ratio >= 0.45
     assert meta.non_straight_length_ratio >= 0.25
-    assert meta.schema_version == "5.2"
+    assert meta.schema_version == "5.3"
     assert meta.num_mandatory_concave_paths >= 2
     if meta.num_long_backbone_paths >= 1:
         assert meta.interior_l4_ratio >= 0.50
