@@ -1,0 +1,110 @@
+# MP3D-Synth v6.0 非对称异构多拓扑拼接（hybrid_topology）10 样本带路径审阅原型配置
+# 构成：完整覆盖 6 种拼接语法 × 3 档大幅尺寸跨度（3 small + 3 medium + 4 large）× 2–6 全档位机械臂数量
+#       严格沿用 v6.0 全部路径/离缝/枪尖/均匀度/零摆设/零碰撞门禁约束！
+
+dataset_name: "mp3d_v6_hybrid_proto10"
+output_dir: "datasets/mp3d_v6_hybrid_proto10"
+base_seed: 202670
+workers: 5
+
+traj_dt_s: 0.035
+sdf_grid_resolution: 84
+max_interior_j123_span_rad: 0.80
+real_robot_ratio: 0.75
+enable_micro_details: true
+detail_strength: 1.0
+max_retries_per_scene: 8
+
+backend:
+  mode: "auto"
+  warp_cache_dir: ".cache/warp"
+  max_ik_batch: 2048
+  verify_near_band_m: 0.012
+
+storage:
+  shard_size: 1000
+  mesh_format: "glb"
+  sqlite_index_name: "manifest.sqlite"
+
+path_budget:
+  scale_multiplier: 2.0
+  # 小型紧凑件（L <= 3.15 m 或面积 <= 22 m²）特别照顾，不强行逼至 >200 条！
+  compact_num_range: [160, 200]
+  compact_len_range_m: [42.0, 55.0]
+  medium_num_range: [200, 248]
+  medium_len_range_m: [60.0, 80.0]
+  full_biw_num_range: [212, 276]
+  full_biw_len_range_m: [78.0, 99.0]
+  large_num_range: [236, 304]
+  large_len_range_m: [91.0, 115.0]
+  min_interior_ratio: 0.72
+  max_simple_ratio: 0.14
+  min_half_balance_ratio: 0.24
+  min_segs_per_robot: 2
+  min_len_per_robot_m: 0.25
+  mandatory_panel_seam_cap_ratio: 0.22
+  exotic_num_scale: 0.72
+  exotic_len_scale: 0.68
+  real_biw_len_scale: 0.78
+
+explicit_scenes:
+  - scene_id: "scene_00000"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "small"
+    num_robots: [2, 2]
+    seed: 70001
+  - scene_id: "scene_00001"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "small"
+    num_robots: [3, 3]
+    seed: 70002
+  - scene_id: "scene_00002"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "small"
+    num_robots: [3, 3]
+    seed: 70003
+  - scene_id: "scene_00003"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "medium"
+    num_robots: [4, 4]
+    seed: 70004
+  - scene_id: "scene_00004"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "medium"
+    num_robots: [4, 4]
+    seed: 70005
+  - scene_id: "scene_00005"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "medium"
+    num_robots: [5, 5]
+    seed: 70006
+  - scene_id: "scene_00006"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "large"
+    num_robots: [5, 5]
+    seed: 70007
+  - scene_id: "scene_00007"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "large"
+    num_robots: [6, 6]
+    seed: 70008
+  - scene_id: "scene_00008"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "large"
+    num_robots: [5, 5]
+    seed: 70009
+  - scene_id: "scene_00009"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "large"
+    num_robots: [6, 6]
+    seed: 70010

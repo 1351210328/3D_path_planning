@@ -20,9 +20,10 @@ splits:
   test: 1000
 
 topology_families:
-  automotive_biw: 0.55
-  industrial_csg: 0.25
-  exotic_topology: 0.20
+  automotive_biw: 0.45
+  hybrid_topology: 0.30
+  industrial_csg: 0.15
+  exotic_topology: 0.10
 
 backend:
   mode: "auto"

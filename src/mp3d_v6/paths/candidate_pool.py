@@ -120,7 +120,7 @@ def compute_v6_path_budget(
 
     # 按拓扑族物理可达性缩放预算（程序化白车身与工业多腔体恒保持 1.0×）
     num_scale, len_scale = 1.0, 1.0
-    if topology_family == "exotic_topology":
+    if topology_family in ("exotic_topology", "hybrid_topology"):
         num_scale = float(bcfg.exotic_num_scale)
         len_scale = float(bcfg.exotic_len_scale)
     elif is_real_biw:

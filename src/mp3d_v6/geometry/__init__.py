@@ -2,6 +2,7 @@
 
 from .registry import (
     FAMILY_SUBTYPES,
+    HYBRID_SUBTYPES,
     PROCEDURAL_AUTO_SUBTYPES,
     REAL_BIW_SUBTYPES,
     GuideWorkspace,
@@ -11,13 +12,14 @@ from .registry import (
     register_workpiece,
     sample_guide_workspace,
 )
-# 触发三大拓扑家族插件自动注册
-from . import automotive, exotic, industrial  # noqa: F401
+# 触发四大拓扑家族插件自动注册
+from . import automotive, exotic, hybrid, industrial  # noqa: F401
 from .real_biw import is_real_biw_subtype, load_real_biw_catalog
 
 __all__ = [
     "REAL_BIW_SUBTYPES",
     "PROCEDURAL_AUTO_SUBTYPES",
+    "HYBRID_SUBTYPES",
     "FAMILY_SUBTYPES",
     "GuideWorkspace",
     "WorkpieceBuildResult",

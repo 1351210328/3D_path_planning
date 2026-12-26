@@ -46,7 +46,17 @@ FAMILY_SUBTYPES: Dict[str, List[str]] = {
         "swiss_cavern",
         "nested_geodesic_cage",
     ],
+    "hybrid_topology": [
+        "hybrid_curved_spine",
+        "hybrid_shell_core",
+        "hybrid_carve_graft",
+        "hybrid_lty_branch",
+        "hybrid_field_morph",
+        "hybrid_cantilever_stack",
+    ],
 }
+
+HYBRID_SUBTYPES: List[str] = FAMILY_SUBTYPES["hybrid_topology"]
 
 
 @dataclass
@@ -151,6 +161,17 @@ def sample_guide_workspace(
         else:
             hx, hy, hz = float(rng.uniform(1.80, 2.12)), float(rng.uniform(0.86, 0.96)), float(rng.uniform(0.70, 0.80))
         center_z = float(hz + rng.uniform(0.46, 0.56))
+
+    elif topology_family == "hybrid_topology":
+        subtype = forced_subtype or str(rng.choice(FAMILY_SUBTYPES["hybrid_topology"]))
+        tier_out = size_tier or str(rng.choice(["small", "medium", "large"], p=[0.30, 0.40, 0.30]))
+        if tier_out == "small":
+            hx, hy, hz = float(rng.uniform(1.32, 1.56)), float(rng.uniform(0.75, 0.92)), float(rng.uniform(0.62, 0.78))
+        elif tier_out == "large":
+            hx, hy, hz = float(rng.uniform(2.45, 2.81)), float(rng.uniform(1.15, 1.48)), float(rng.uniform(0.88, 1.15))
+        else:
+            hx, hy, hz = float(rng.uniform(1.78, 2.18)), float(rng.uniform(0.95, 1.24)), float(rng.uniform(0.74, 0.98))
+        center_z = float(hz + rng.uniform(0.42, 0.52))
 
     else:
         subtype = forced_subtype or str(rng.choice(FAMILY_SUBTYPES["exotic_topology"]))
