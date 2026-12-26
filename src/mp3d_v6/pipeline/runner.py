@@ -78,6 +78,9 @@ def load_config_and_tasks(
         min_segs_per_robot=int(pb_raw.get("min_segs_per_robot", 2)),
         min_len_per_robot_m=float(pb_raw.get("min_len_per_robot_m", 0.25)),
         mandatory_panel_seam_cap_ratio=float(pb_raw.get("mandatory_panel_seam_cap_ratio", 0.22)),
+        exotic_num_scale=float(pb_raw.get("exotic_num_scale", 0.72)),
+        exotic_len_scale=float(pb_raw.get("exotic_len_scale", 0.68)),
+        real_biw_len_scale=float(pb_raw.get("real_biw_len_scale", 0.78)),
     )
     be_raw = raw.get("backend") or {}
     backend_cfg = BackendConfig(

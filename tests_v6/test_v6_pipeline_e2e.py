@@ -60,6 +60,36 @@ def test_small_model_budget_is_friendly_and_2x() -> None:
     assert b_lrg["num_range"] == (236, 304)
 
 
+def test_topology_aware_budget_scales() -> None:
+    cfg = PathBudgetConfig()
+    rng = np.random.default_rng(11)
+    # exotic_topology: 中型 L=3.7m -> num * 0.72, len * 0.68
+    b_ex = compute_v6_path_budget(
+        None, np.array([-1.85, -0.88, 0.5]), np.array([1.85, 0.88, 1.9]), cfg, rng,
+        topology_family="exotic_topology",
+    )
+    assert b_ex["budget_family_scale"] == {"num": 0.72, "len": 0.68}
+    assert b_ex["num_range"] == (round(200 * 0.72), round(248 * 0.72))
+    assert b_ex["len_range_m"] == (round(60.0 * 0.68, 2), round(80.0 * 0.68, 2))
+
+    # real_biw: 全尺寸 L=4.6m -> num 保持 1.0, len * 0.78
+    b_real = compute_v6_path_budget(
+        None, np.array([-2.3, -0.92, 0.5]), np.array([2.3, 0.92, 1.9]), cfg, rng,
+        topology_family="automotive_biw", is_real_biw=True,
+    )
+    assert b_real["budget_family_scale"] == {"num": 1.0, "len": 0.78}
+    assert b_real["num_range"] == (212, 276)
+    assert b_real["len_range_m"] == (round(78.0 * 0.78, 2), round(99.0 * 0.78, 2))
+
+    # 工业多腔体: 保持 1.0× 不变
+    b_ind = compute_v6_path_budget(
+        None, np.array([-1.35, -0.75, 0.5]), np.array([1.35, 0.75, 1.8]), cfg, rng,
+        topology_family="industrial_csg",
+    )
+    assert b_ind["budget_family_scale"] == {"num": 1.0, "len": 1.0}
+    assert b_ind["num_range"] == (160, 200)
+
+
 def test_v6_e2e_single_compact_scene_build_and_strict_cpu_verify() -> None:
     tmp_root = Path(".cache/tmp/pytest_v6_e2e")
     if tmp_root.exists():

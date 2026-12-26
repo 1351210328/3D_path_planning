@@ -65,6 +65,11 @@ class PathBudgetConfig:
     min_len_per_robot_m: float = 0.25      # 每台机械臂有效加工弧长 >= 0.25 m
     mandatory_panel_seam_cap_ratio: float = 0.22  # 强制工业板件随形接缝上限占比
 
+    # 按拓扑族物理可达性微调的 2× 预算系数（程序化白车身/工业多腔体恒为 1.0）
+    exotic_num_scale: float = 0.72         # 强封闭奇异拓扑路径条数系数
+    exotic_len_scale: float = 0.68         # 强封闭奇异拓扑路径总长系数
+    real_biw_len_scale: float = 0.78       # 真实冲压减重孔白车身总长系数（条数保持 1.0）
+
 
 @dataclass
 class LayoutConfig:

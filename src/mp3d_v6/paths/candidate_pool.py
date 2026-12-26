@@ -75,9 +75,14 @@ def compute_v6_path_budget(
     body_max: np.ndarray,
     budget_cfg: Optional[PathBudgetConfig] = None,
     rng: Optional[np.random.Generator] = None,
+    topology_family: str = "automotive_biw",
+    is_real_biw: bool = False,
 ) -> Dict:
     """
-    依据工件真实长度与表面积计算 v6.0 2× 目标与最低门禁预算（明确照顾小型紧凑件！）。
+    依据工件真实长度、表面积与拓扑族物理可达性计算 v6.0 2× 目标与最低门禁预算：
+    - 严格照顾小型紧凑件（compact 保持 160–200 / 42–55 m）；
+    - 对强封闭 `exotic_topology` 施加 `(exotic_num_scale, exotic_len_scale)` 可达性系数；
+    - 对自带密集冲压孔的 `real_biw` 保持条数 1.0×、总长乘 `real_biw_len_scale`。
     """
     bcfg = budget_cfg or PathBudgetConfig()
     g = rng or np.random.default_rng(42)
@@ -113,6 +118,18 @@ def compute_v6_path_budget(
         l4_frac = float(g.uniform(0.130, 0.165))
         l3_frac = float(g.uniform(0.210, 0.250))
 
+    # 按拓扑族物理可达性缩放预算（程序化白车身与工业多腔体恒保持 1.0×）
+    num_scale, len_scale = 1.0, 1.0
+    if topology_family == "exotic_topology":
+        num_scale = float(bcfg.exotic_num_scale)
+        len_scale = float(bcfg.exotic_len_scale)
+    elif is_real_biw:
+        len_scale = float(bcfg.real_biw_len_scale)
+    n_lo = max(40, int(round(n_lo * num_scale)))
+    n_hi = max(n_lo + 4, int(round(n_hi * num_scale)))
+    l_lo = round(float(l_lo) * len_scale, 2)
+    l_hi = round(float(l_hi) * len_scale, 2)
+
     target_n = int(g.integers(n_lo, n_hi + 1)) if n_hi > n_lo else int(n_lo)
     target_len = float(g.uniform(l_lo, l_hi))
     l2_frac = float(g.uniform(0.285, 0.330))
@@ -134,6 +151,7 @@ def compute_v6_path_budget(
         "min_total_length_m": float(l_lo),
         "target_total_length_m": float(target_len),
         "tier_quotas": tier_quotas,
+        "budget_family_scale": {"num": num_scale, "len": len_scale},
     }
 
 
@@ -202,7 +220,10 @@ def generate_candidate_paths(
     body_min, body_max = guide.bbox_min, guide.bbox_max
     cav_center = 0.5 * (body_min + body_max)
     base_positions = np.array([r.base_position for r in robots], dtype=np.float64)
-    budget = compute_v6_path_budget(visual_mesh, body_min, body_max, bcfg, rng)
+    budget = compute_v6_path_budget(
+        visual_mesh, body_min, body_max, bcfg, rng,
+        topology_family=guide.topology_family, is_real_biw=is_real_biw,
+    )
     target_n = int(budget["target_num_paths"])
     tier_quotas = budget["tier_quotas"]
 
