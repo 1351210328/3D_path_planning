@@ -184,15 +184,15 @@ def run_batch_generation(
     store = ShardedDatasetStore(out_dir, cfg.storage)
 
     pending = [t for t in all_tasks if (not resume) or (not store.has_passed_scene(t.scene_id))]
-    gpus = detect_available_gpus(min_free_mb=1800) if cfg.backend.mode != "cpu_coal" else []
+    gpus = detect_available_gpus(min_free_mb=1500) if cfg.backend.mode != "cpu_coal" else []
     n_workers = max(1, int(workers_override or cfg_workers))
     n_workers = min(n_workers, max(1, len(pending)))
 
     if gpus:
-        # 每卡按空闲显存安全分配最多 2–3 个并发 Warp Worker
+        # 每卡按空闲显存安全分配最多 5 个并发 Warp 槽位（单 Worker 仅占 ~500 MB 显存，按空闲显存加权分发）
         gpu_slots: List[str] = []
         for g_idx, free_mb in gpus:
-            cap = max(1, min(3, free_mb // 1800))
+            cap = max(1, min(5, free_mb // 1500))
             gpu_slots.extend([f"cuda:{g_idx}"] * cap)
         assigned_devs = [gpu_slots[i % len(gpu_slots)] for i in range(len(pending))]
         print(

@@ -1,0 +1,700 @@
+# MP3D-Synth v6.0 100 场景先行数据集配置（严格 50 类真实车模 + 50 奇异/异构拓扑）
+# 划分：train=80 (40汽车+40奇异) / val=10 (5汽车+5奇异) / test=10 (5汽车+5奇异)
+# 汽车类 50 = 40 程序化全谱系车型 (6款) + 10 真实白车身 (4款)
+# 奇异类 50 = 42 非对称异构多拓扑拼接 (6语法×3尺寸档) + 8 经典封闭奇异拓扑 (4款×3尺寸档)
+
+dataset_name: "mp3d_v6_pilot_100"
+output_dir: "datasets/mp3d_v6_pilot_100"
+base_seed: 20268000
+workers: 12
+
+traj_dt_s: 0.035
+sdf_grid_resolution: 84
+max_interior_j123_span_rad: 0.80
+real_robot_ratio: 0.75
+enable_micro_details: true
+detail_strength: 1.0
+max_retries_per_scene: 5
+
+backend:
+  mode: "auto"
+  warp_cache_dir: ".cache/warp"
+  max_ik_batch: 2048
+  verify_near_band_m: 0.012
+
+storage:
+  shard_size: 1000
+  mesh_format: "glb"
+  sqlite_index_name: "manifest.sqlite"
+
+path_budget:
+  scale_multiplier: 2.0
+  compact_num_range: [160, 200]
+  compact_len_range_m: [42.0, 55.0]
+  medium_num_range: [200, 248]
+  medium_len_range_m: [60.0, 80.0]
+  full_biw_num_range: [212, 276]
+  full_biw_len_range_m: [78.0, 99.0]
+  large_num_range: [236, 304]
+  large_len_range_m: [91.0, 115.0]
+  min_interior_ratio: 0.72
+  max_simple_ratio: 0.14
+  min_half_balance_ratio: 0.24
+  min_segs_per_robot: 2
+  min_len_per_robot_m: 0.25
+  mandatory_panel_seam_cap_ratio: 0.22
+  exotic_num_scale: 0.72
+  exotic_len_scale: 0.68
+  real_biw_len_scale: 0.78
+
+explicit_scenes:
+  - scene_id: "scene_00000"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 80001
+  - scene_id: "scene_00001"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 80132
+  - scene_id: "scene_00002"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 80263
+  - scene_id: "scene_00003"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 80394
+  - scene_id: "scene_00004"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 80525
+  - scene_id: "scene_00005"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 80656
+  - scene_id: "scene_00006"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 80787
+  - scene_id: "scene_00007"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 80918
+  - scene_id: "scene_00008"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [2, 6]
+    seed: 81049
+  - scene_id: "scene_00009"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 81180
+  - scene_id: "scene_00010"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 81311
+  - scene_id: "scene_00011"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 81442
+  - scene_id: "scene_00012"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 81573
+  - scene_id: "scene_00013"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 81704
+  - scene_id: "scene_00014"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 81835
+  - scene_id: "scene_00015"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 81966
+  - scene_id: "scene_00016"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 82097
+  - scene_id: "scene_00017"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 82228
+  - scene_id: "scene_00018"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [2, 6]
+    seed: 82359
+  - scene_id: "scene_00019"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 82490
+  - scene_id: "scene_00020"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 82621
+  - scene_id: "scene_00021"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 82752
+  - scene_id: "scene_00022"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 82883
+  - scene_id: "scene_00023"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 83014
+  - scene_id: "scene_00024"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 83145
+  - scene_id: "scene_00025"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 83276
+  - scene_id: "scene_00026"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 83407
+  - scene_id: "scene_00027"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 83538
+  - scene_id: "scene_00028"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_camry_sedan"
+    num_robots: [2, 6]
+    seed: 83669
+  - scene_id: "scene_00029"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 83800
+  - scene_id: "scene_00030"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 83931
+  - scene_id: "scene_00031"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 84062
+  - scene_id: "scene_00032"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 84193
+  - scene_id: "scene_00033"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 84324
+  - scene_id: "scene_00034"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 84455
+  - scene_id: "scene_00035"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 84586
+  - scene_id: "scene_00036"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 84717
+  - scene_id: "scene_00037"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 84848
+  - scene_id: "scene_00038"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [2, 6]
+    seed: 84979
+  - scene_id: "scene_00039"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 85110
+  - scene_id: "scene_00040"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 85241
+  - scene_id: "scene_00041"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 85372
+  - scene_id: "scene_00042"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 85503
+  - scene_id: "scene_00043"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 85634
+  - scene_id: "scene_00044"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 85765
+  - scene_id: "scene_00045"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 85896
+  - scene_id: "scene_00046"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 86027
+  - scene_id: "scene_00047"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 86158
+  - scene_id: "scene_00048"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [2, 6]
+    seed: 86289
+  - scene_id: "scene_00049"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 86420
+  - scene_id: "scene_00050"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 86551
+  - scene_id: "scene_00051"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 86682
+  - scene_id: "scene_00052"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 86813
+  - scene_id: "scene_00053"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 86944
+  - scene_id: "scene_00054"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 87075
+  - scene_id: "scene_00055"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "nested_geodesic_cage"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 87206
+  - scene_id: "scene_00056"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 87337
+  - scene_id: "scene_00057"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 87468
+  - scene_id: "scene_00058"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [2, 6]
+    seed: 87599
+  - scene_id: "scene_00059"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 87730
+  - scene_id: "scene_00060"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 87861
+  - scene_id: "scene_00061"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 87992
+  - scene_id: "scene_00062"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 88123
+  - scene_id: "scene_00063"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 88254
+  - scene_id: "scene_00064"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 88385
+  - scene_id: "scene_00065"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 88516
+  - scene_id: "scene_00066"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 88647
+  - scene_id: "scene_00067"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "gyroid_monolith"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 88778
+  - scene_id: "scene_00068"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_camry_sedan"
+    num_robots: [2, 6]
+    seed: 88909
+  - scene_id: "scene_00069"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 89040
+  - scene_id: "scene_00070"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 89171
+  - scene_id: "scene_00071"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 89302
+  - scene_id: "scene_00072"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 89433
+  - scene_id: "scene_00073"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 89564
+  - scene_id: "scene_00074"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 89695
+  - scene_id: "scene_00075"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 89826
+  - scene_id: "scene_00076"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 89957
+  - scene_id: "scene_00077"
+    split: "train"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 90088
+  - scene_id: "scene_00078"
+    split: "train"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_nio_hercules_suv"
+    num_robots: [2, 6]
+    seed: 90219
+  - scene_id: "scene_00079"
+    split: "train"
+    topology_family: "exotic_topology"
+    topology_subtype: "torus_knot_vault"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 90350
+  - scene_id: "scene_00080"
+    split: "val"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 90481
+  - scene_id: "scene_00081"
+    split: "val"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 90612
+  - scene_id: "scene_00082"
+    split: "val"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 90743
+  - scene_id: "scene_00083"
+    split: "val"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 90874
+  - scene_id: "scene_00084"
+    split: "val"
+    topology_family: "automotive_biw"
+    topology_subtype: "mpv_7seat_biw"
+    num_robots: [2, 6]
+    seed: 91005
+  - scene_id: "scene_00085"
+    split: "val"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_shell_core"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 91136
+  - scene_id: "scene_00086"
+    split: "val"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_pickup_biw"
+    num_robots: [2, 6]
+    seed: 91267
+  - scene_id: "scene_00087"
+    split: "val"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_curved_spine"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 91398
+  - scene_id: "scene_00088"
+    split: "val"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_ccsa_yaris_hatchback"
+    num_robots: [2, 6]
+    seed: 91529
+  - scene_id: "scene_00089"
+    split: "val"
+    topology_family: "exotic_topology"
+    topology_subtype: "swiss_cavern"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 91660
+  - scene_id: "scene_00090"
+    split: "test"
+    topology_family: "automotive_biw"
+    topology_subtype: "compact_hatch_biw"
+    num_robots: [2, 6]
+    seed: 91791
+  - scene_id: "scene_00091"
+    split: "test"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_carve_graft"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 91922
+  - scene_id: "scene_00092"
+    split: "test"
+    topology_family: "automotive_biw"
+    topology_subtype: "sports_coupe_biw"
+    num_robots: [2, 6]
+    seed: 92053
+  - scene_id: "scene_00093"
+    split: "test"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_lty_branch"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 92184
+  - scene_id: "scene_00094"
+    split: "test"
+    topology_family: "automotive_biw"
+    topology_subtype: "sedan_biw"
+    num_robots: [2, 6]
+    seed: 92315
+  - scene_id: "scene_00095"
+    split: "test"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_field_morph"
+    size_tier: "large"
+    num_robots: [2, 6]
+    seed: 92446
+  - scene_id: "scene_00096"
+    split: "test"
+    topology_family: "automotive_biw"
+    topology_subtype: "fullsize_offroad_suv_biw"
+    num_robots: [2, 6]
+    seed: 92577
+  - scene_id: "scene_00097"
+    split: "test"
+    topology_family: "hybrid_topology"
+    topology_subtype: "hybrid_cantilever_stack"
+    size_tier: "small"
+    num_robots: [2, 6]
+    seed: 92708
+  - scene_id: "scene_00098"
+    split: "test"
+    topology_family: "automotive_biw"
+    topology_subtype: "real_drivaer_fastback_coupe"
+    num_robots: [2, 6]
+    seed: 92839
+  - scene_id: "scene_00099"
+    split: "test"
+    topology_family: "exotic_topology"
+    topology_subtype: "nested_geodesic_cage"
+    size_tier: "medium"
+    num_robots: [2, 6]
+    seed: 92970
