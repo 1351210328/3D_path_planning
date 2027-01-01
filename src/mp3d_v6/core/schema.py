@@ -138,16 +138,49 @@ class TargetPathMeta:
     concave_angle_deg: float = 180.0
     bidirectional: bool = True
     splittable: bool = True
+    sample_step_m: float = 0.024            # paths.npz 中当前保存的离散采样步距（m，新版本默认 0.005 m）
+    has_spline: bool = False                # 是否在 path_splines.npz 中配套保存连续参数样条曲线
+    spline_type: str = ""                   # 样条类型标识（如 "pchip_cubic_slerp"）
+    num_spline_knots: int = 0               # 样条控制节点数量 M
+
+
+@dataclass
+class PathSpline:
+    """
+    单条 6-DoF 目标路径的连续参数样条曲线表达（位置 PCHIP 三次多项式 + 姿态 SO(3) Slerp）。
+
+    支持在不重新运行场景生成的前提下，按任意步距 `step_m` 或任意点数 `num_points` 重新采样。
+    """
+
+    spline_type: str                        # "pchip_cubic_slerp"
+    degree: int                             # 三次样条 degree = 3
+    knots: np.ndarray                       # (M,) float64 严格递增节点弧长（m）
+    pos_coeffs: np.ndarray                  # (4, M-1, 3) float64 分段三次幂基多项式系数
+    ctrl_positions: np.ndarray              # (M, 3) float64 控制节点 3D 位置（m）
+    ctrl_quats_xyzw: np.ndarray             # (M, 4) float64 连续对齐的控制节点四元数 [qx, qy, qz, qw]
+    total_arc_length_m: float = 0.0         # 样条总弧长（m）
 
 
 @dataclass
 class TargetPath:
-    """单条完整 6-DoF 固定位姿目标加工路径。"""
+    """单条完整 6-DoF 固定位姿目标加工路径（含离散路点与可选连续参数样条）。"""
 
     meta: TargetPathMeta
     positions: np.ndarray                   # (K, 3) float64
     quaternions_xyzw: np.ndarray            # (K, 4) float64
     arc_lengths: np.ndarray                 # (K,) float64
+    spline: Optional[PathSpline] = None
+
+    def resample(
+        self,
+        step_m: Optional[float] = None,
+        num_points: Optional[int] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """依据已保存的连续样条曲线（若旧数据缺省则自动现场拟合）按任意粒度重采样 6-DoF 路点。"""
+        from ..paths.spline import build_path_spline, resample_path_from_spline
+
+        sp = self.spline if self.spline is not None else build_path_spline(self.positions, self.quaternions_xyzw, self.arc_lengths)
+        return resample_path_from_spline(sp, step_m=step_m, num_points=num_points)
 
 
 @dataclass
@@ -293,31 +326,68 @@ def load_portals_json(scene_dir: Path) -> List[PortalSpec]:
     return [PortalSpec(**it) for it in json.loads(p.read_text(encoding="utf-8"))]
 
 
-def save_paths_bundle(scene_dir: Path, paths: List[TargetPath]) -> None:
+def save_paths_bundle(scene_dir: Path, paths: List[TargetPath], save_splines: bool = True) -> None:
+    """将全部目标路径元数据（`paths_meta.json`）、细粒度离散路点（`paths.npz`）与参数样条（`path_splines.npz`）落盘。"""
     metas = [asdict(p.meta) for p in paths]
     save_json(scene_dir / "paths_meta.json", metas)
     arrays: Dict[str, np.ndarray] = {}
+    spline_arrays: Dict[str, np.ndarray] = {}
+    spline_type_seen = "pchip_cubic_slerp"
+    spline_deg_seen = 3
+
     for p in paths:
         pid = p.meta.path_id
         arrays[f"pos_{pid}"] = np.asarray(p.positions, dtype=np.float32)
         arrays[f"quat_{pid}"] = np.asarray(p.quaternions_xyzw, dtype=np.float32)
         arrays[f"arc_{pid}"] = np.asarray(p.arc_lengths, dtype=np.float32)
+        if save_splines and p.spline is not None:
+            sp = p.spline
+            spline_type_seen = str(sp.spline_type)
+            spline_deg_seen = int(sp.degree)
+            spline_arrays[f"knots_{pid}"] = np.asarray(sp.knots, dtype=np.float64)
+            spline_arrays[f"pos_coeffs_{pid}"] = np.asarray(sp.pos_coeffs, dtype=np.float64)
+            spline_arrays[f"ctrl_pos_{pid}"] = np.asarray(sp.ctrl_positions, dtype=np.float64)
+            spline_arrays[f"ctrl_quat_{pid}"] = np.asarray(sp.ctrl_quats_xyzw, dtype=np.float64)
+
     np.savez_compressed(scene_dir / "paths.npz", **arrays)
+    if save_splines and spline_arrays:
+        spline_arrays["spline_type"] = np.array(spline_type_seen)
+        spline_arrays["spline_degree"] = np.array(spline_deg_seen, dtype=np.int32)
+        np.savez_compressed(scene_dir / "path_splines.npz", **spline_arrays)
 
 
 def load_paths_bundle(scene_dir: Path) -> List[TargetPath]:
+    """从磁盘加载全部目标路径离散点及配套参数样条（自动兼容不含 `path_splines.npz` 的历史数据集）。"""
     metas = json.loads((scene_dir / "paths_meta.json").read_text(encoding="utf-8"))
     data = np.load(scene_dir / "paths.npz")
+    spline_path = scene_dir / "path_splines.npz"
+    sp_data = np.load(spline_path, allow_pickle=False) if spline_path.exists() else None
+    sp_type = str(sp_data["spline_type"].item()) if (sp_data is not None and "spline_type" in sp_data) else "pchip_cubic_slerp"
+    sp_deg = int(sp_data["spline_degree"].item()) if (sp_data is not None and "spline_degree" in sp_data) else 3
+
     out: List[TargetPath] = []
     for m in metas:
         meta = TargetPathMeta(**m)
         pid = meta.path_id
+        sp_obj: Optional[PathSpline] = None
+        if sp_data is not None and f"knots_{pid}" in sp_data:
+            knots = np.asarray(sp_data[f"knots_{pid}"], dtype=np.float64)
+            sp_obj = PathSpline(
+                spline_type=meta.spline_type or sp_type,
+                degree=sp_deg,
+                knots=knots,
+                pos_coeffs=np.asarray(sp_data[f"pos_coeffs_{pid}"], dtype=np.float64),
+                ctrl_positions=np.asarray(sp_data[f"ctrl_pos_{pid}"], dtype=np.float64),
+                ctrl_quats_xyzw=np.asarray(sp_data[f"ctrl_quat_{pid}"], dtype=np.float64),
+                total_arc_length_m=float(knots[-1] - knots[0]) if len(knots) >= 2 else 0.0,
+            )
         out.append(
             TargetPath(
                 meta=meta,
                 positions=np.asarray(data[f"pos_{pid}"], dtype=np.float64),
                 quaternions_xyzw=np.asarray(data[f"quat_{pid}"], dtype=np.float64),
                 arc_lengths=np.asarray(data[f"arc_{pid}"], dtype=np.float64),
+                spline=sp_obj,
             )
         )
     return out

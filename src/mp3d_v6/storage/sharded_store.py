@@ -5,7 +5,7 @@ MP3D-Synth v6.0 面向 10,000+ 规模的分片存储、压缩 `.glb` 网格与 S
 `<root>/<split>/shard_000/scene_00000/`
   - `workpiece.glb`（压缩二进制 glTF，比 ASCII `.obj` 省 ~3.5× 磁盘且加载快 ~8×，无 Y-up 旋转误差）
   - `robots/robot_0.urdf ...` 与 `robots/robots_spec.json`
-  - `portals.json`、`paths_meta.json`、`paths.npz`
+  - `portals.json`、`paths_meta.json`、`paths.npz`（默认 5 mm 细粒度离散点）、`path_splines.npz`（连续参数样条）
   - `witness_solution.npz`、`metadata.json`
 `<root>/manifest.sqlite`（SQLite WAL 并发安全原子索引，支持多卡中断秒级续跑！）
 `<root>/dataset_index.json`（轻量汇总摘要索引，方便人工查阅）
@@ -43,6 +43,7 @@ from ..core.schema import (
     save_scene_metadata,
     save_witness_bundle,
 )
+from ..paths.spline import densify_paths_and_remap_assignments
 from ..robot.kinematics import RobotKinematics
 from ..robot.urdf import write_robot_urdf
 
@@ -169,8 +170,14 @@ class ShardedDatasetStore:
 
         save_robots_json(scene_dir, robots)
         save_portals_json(scene_dir, portals)
-        save_paths_bundle(scene_dir, paths)
-        save_witness_bundle(scene_dir, timestamps, joint_trajectories, assignments, makespan_s)
+        paths_out, assigns_out = densify_paths_and_remap_assignments(
+            paths=paths,
+            assignments=assignments,
+            export_step_m=float(self.cfg.export_path_step_m),
+            build_splines=bool(self.cfg.save_path_splines),
+        )
+        save_paths_bundle(scene_dir, paths_out, save_splines=bool(self.cfg.save_path_splines))
+        save_witness_bundle(scene_dir, timestamps, joint_trajectories, assigns_out, makespan_s)
         save_scene_metadata(scene_dir, meta)
         return mesh_rel
 

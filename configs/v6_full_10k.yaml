@@ -35,6 +35,8 @@ storage:
   shard_size: 1000
   mesh_format: "glb"
   sqlite_index_name: "manifest.sqlite"
+  export_path_step_m: 0.005
+  save_path_splines: true
 
 path_budget:
   scale_multiplier: 2.0

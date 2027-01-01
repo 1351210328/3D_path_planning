@@ -95,6 +95,8 @@ def load_config_and_tasks(
         shard_size=int(st_raw.get("shard_size", 1000)),
         mesh_format=str(st_raw.get("mesh_format", "glb")),
         sqlite_index_name=str(st_raw.get("sqlite_index_name", "manifest.sqlite")),
+        export_path_step_m=float(st_raw.get("export_path_step_m", 0.005)),
+        save_path_splines=bool(st_raw.get("save_path_splines", True)),
     )
     cfg = ConstraintConfig(
         schema_version="6.0",

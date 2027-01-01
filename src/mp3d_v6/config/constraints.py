@@ -99,12 +99,14 @@ class BackendConfig:
 
 @dataclass
 class StorageConfig:
-    """面向 10,000+ 规模数据集的分片目录 + 压缩网格 + SQLite WAL 原子索引配置。"""
+    """面向 10,000+ 规模数据集的分片目录 + 压缩网格 + SQLite WAL 原子索引 + 密采样与样条存储配置。"""
 
     shard_size: int = 1000                 # 每片目录存放 1,000 个场景（shard_000/scene_00000）
     mesh_format: str = "glb"               # "glb"（推荐，比 ASCII .obj 小 3.5x 且加载快 8x）或 "obj"
     sqlite_index_name: str = "manifest.sqlite"
     save_convex_hulls: bool = False        # v6 全链路精确 BVH，默认不存冗余近似凸包以省 30% 磁盘
+    export_path_step_m: float = 0.005      # 落盘保存的细粒度路点采样步距（默认 5 mm，约原 24 mm 步距的 5 倍精度）
+    save_path_splines: bool = True         # 是否保存每条路径的连续参数样条曲线至 path_splines.npz（支持任意粒度重采样）
 
 
 @dataclass

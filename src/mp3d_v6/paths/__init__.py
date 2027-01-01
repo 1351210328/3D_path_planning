@@ -16,6 +16,14 @@ from .panel_seams import (
     regularize_conformal_seam,
     trim_occluded_sections_batch,
 )
+from .spline import (
+    build_path_spline,
+    densify_paths_and_remap_assignments,
+    evaluate_path_spline,
+    evaluate_path_spline_derivatives,
+    path_spline_to_bspline,
+    resample_path_from_spline,
+)
 from .surface_snapper import (
     INTERIOR_ZONES,
     SURFACE_ZONES,
@@ -59,4 +67,10 @@ __all__ = [
     "sample_zone_surface_walk_at_seed",
     "sample_corner_zone_raw",
     "count_adjacent_walls",
+    "build_path_spline",
+    "evaluate_path_spline",
+    "evaluate_path_spline_derivatives",
+    "path_spline_to_bspline",
+    "resample_path_from_spline",
+    "densify_paths_and_remap_assignments",
 ]
